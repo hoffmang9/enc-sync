@@ -185,11 +185,15 @@ fn extract_enc_zip(zip_path: &Path, target_dir: &Path) -> Result<()> {
             fs::create_dir_all(&dest)?;
             continue;
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut outfile = File::create(&dest)?;
-        copy(&mut entry, &mut outfile)?;
+        let parent = dest.parent().unwrap_or(&target_dir).to_path_buf();
+        fs::create_dir_all(&parent)?;
+        // Write next to the destination, then rename: a running OpenCPN
+        // reading the cell never sees a partly written file.
+        let mut tmp = tempfile::NamedTempFile::new_in(&parent)
+            .with_context(|| format!("creating temporary file near {}", dest.display()))?;
+        copy(&mut entry, tmp.as_file_mut())?;
+        tmp.persist(&dest)
+            .with_context(|| format!("replacing {}", dest.display()))?;
     }
 
     Ok(())
