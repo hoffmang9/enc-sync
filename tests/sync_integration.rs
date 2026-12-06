@@ -15,6 +15,7 @@ fn write_config(config_path: &Path, chart_dir: &str, catalog_base_url: &str) {
 chart_dir = "{chart_dir}"
 catalog_base_url = "{catalog_base_url}"
 states = ["CA"]
+update_running_opencpn = false
 restart_opencpn = false
 rebuild_chart_db = false
 "#

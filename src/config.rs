@@ -30,10 +30,23 @@ pub struct Config {
     /// default NOAA/ACE URL.
     #[serde(default)]
     pub catalog_base_url: Option<String>,
+    /// After charts change, ask a running OpenCPN to rescan its chart
+    /// directories in place (`opencpn --remote --update_charts`).
+    #[serde(default = "default_true")]
+    pub update_running_opencpn: bool,
+    /// Quit and relaunch OpenCPN to load changed charts: always when
+    /// `update_running_opencpn` is off, otherwise only as a fallback when the
+    /// running OpenCPN cannot update in place. Also starts OpenCPN if it is
+    /// not running.
     #[serde(default = "default_true")]
     pub restart_opencpn: bool,
+    /// Pass `-D` (full chart database rebuild) when (re)starting OpenCPN.
     #[serde(default = "default_true")]
     pub rebuild_chart_db: bool,
+    /// OpenCPN executable to run. Defaults to `opencpn` on `PATH`, then
+    /// `/Applications/OpenCPN.app/Contents/MacOS/OpenCPN`.
+    #[serde(default)]
+    pub opencpn_path: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -190,6 +203,35 @@ restart_opencpn = false
         assert!(config.inland);
         assert!(!config.restart_opencpn);
         assert!(config.rebuild_chart_db);
+        assert!(config.update_running_opencpn);
+        assert_eq!(config.opencpn_path, None);
+    }
+
+    #[test]
+    fn load_config_parses_opencpn_reload_fields() {
+        let dir = TempDir::new().unwrap();
+        let chart_dir = dir.path().join("Charts");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+chart_dir = "{}"
+update_running_opencpn = false
+opencpn_path = "/opt/opencpn/bin/opencpn"
+"#,
+                toml_path(&chart_dir)
+            ),
+        )
+        .unwrap();
+
+        let config = load_config(&path).unwrap();
+        assert!(!config.update_running_opencpn);
+        assert!(config.restart_opencpn);
+        assert_eq!(
+            config.opencpn_path,
+            Some(PathBuf::from("/opt/opencpn/bin/opencpn"))
+        );
     }
 
     #[test]

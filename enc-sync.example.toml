@@ -27,6 +27,17 @@ coast_guard_districts = []     # e.g. "13" → ENC/US_CGD13
 # all_enc = true               # at least sync ENC/US (national catalog)
 # inland = true                # at least sync US Army Corps inland folders
 
-# After a successful download, quit and relaunch OpenCPN.
+# After charts change, ask a running OpenCPN to rescan its chart folders in
+# place (`opencpn --remote --update_charts`, needs an OpenCPN build with it).
+update_running_opencpn = true
+
+# Quit and relaunch OpenCPN to load changed charts. With
+# update_running_opencpn on, only used when the running OpenCPN cannot update
+# in place (for example an older build). Also starts OpenCPN if not running.
 restart_opencpn = true
+# Pass -D (full chart database rebuild) when (re)starting OpenCPN.
 rebuild_chart_db = true
+
+# OpenCPN executable; defaults to `opencpn` on PATH, then
+# /Applications/OpenCPN.app/Contents/MacOS/OpenCPN.
+# opencpn_path = "/Applications/OpenCPN.app/Contents/MacOS/OpenCPN"

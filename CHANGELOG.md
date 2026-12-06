@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `update_running_opencpn` (default on): after charts change, ask a running
+  OpenCPN to rescan its chart folders in place with
+  `opencpn --remote --update_charts` instead of restarting it. Retries while
+  OpenCPN reports its chart database busy. Requires an OpenCPN build with that
+  option; older builds fall back to `restart_opencpn`.
+- `opencpn_path` to choose the OpenCPN executable, for example a local build.
+
+### Changed
+
+- `restart_opencpn` is now the fallback when the running OpenCPN cannot update
+  in place, or the only method when `update_running_opencpn = false`.
+- Cell files are extracted to a temporary file and renamed into place, so a
+  running OpenCPN never reads a partly written cell.
+
 ## [1.0.0-rc2] - 2026-06-01
 
 ### Added

@@ -47,14 +47,14 @@ use charts::{
 };
 use config::prepare_chart_dir;
 use logging::{routine, LogOptions};
-use opencpn::restart_opencpn;
+use opencpn::reload_charts;
 use sources::{enc_root, select_sources};
 
 /// Controls whether enc-sync downloads chart cells or only refreshes catalogs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOptions {
     /// Download catalogs for selected sources, but do not download chart cells
-    /// or restart OpenCPN.
+    /// or reload charts in OpenCPN.
     pub catalog_only: bool,
     /// Reduce routine progress logs for cron; errors and download activity stay at info.
     pub cron: bool,
@@ -129,13 +129,13 @@ pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
     }
 
     if options.catalog_only {
-        routine(log, "Catalog-only mode; skipping OpenCPN restart");
+        routine(log, "Catalog-only mode; skipping OpenCPN chart reload");
         return finalize(failed);
     }
 
-    if updated > 0 && config.restart_opencpn {
-        restart_opencpn(config.rebuild_chart_db)?;
-    } else if updated == 0 {
+    if updated > 0 {
+        reload_charts(config)?;
+    } else {
         log::info!("No chart files changed; leaving OpenCPN running");
     }
 

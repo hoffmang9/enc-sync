@@ -225,8 +225,10 @@ mod tests {
             all_enc: false,
             inland: false,
             catalog_base_url: None,
+            update_running_opencpn: false,
             restart_opencpn: false,
             rebuild_chart_db: false,
+            opencpn_path: None,
         }
     }
 
