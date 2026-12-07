@@ -66,6 +66,11 @@ impl Stager {
         &self.dir
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_dir(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
     /// Replace `path` atomically: write through `write` into a temporary
     /// file, flush it to disk, then rename it over `path`.
     pub(crate) fn write(

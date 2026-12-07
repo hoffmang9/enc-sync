@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - US Army Corps inland (IENC) catalogs parse again. They now give dates as
   `MM/DD/YYYY` and times as `HH:MM`, which failed the whole catalog.
 
+### Security
+
+- `zip` was updated from 2.x to 9.9.0 (deflate only, via flate2 with
+  zlib-rs) to address GHSA-m665-v7pm-7grj, GHSA-q7v9-x93c-xqv3 and
+  GHSA-8hxf-qr8p-62x4; enc-sync never called the affected APIs (no extract,
+  no streaming reader, no AES), so users were not exposed through it; and the
+  update also drops the bzip2, zstd, lzma and AES dependencies.
+
 ## [1.0.0-rc3] - 2026-12-06
 
 ### Added
