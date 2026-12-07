@@ -2,7 +2,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{build_cell_zip, noaa_catalog_xml, MockHttpServer};
+use common::{build_cell_zip, build_zip, noaa_catalog_xml, MockHttpServer};
 use enc_sync::{load_config, run, run_with_options, RunOptions};
 use tempfile::TempDir;
 
@@ -181,6 +181,76 @@ fn installs_without_recorded_editions_use_the_previous_catalog() {
     server.set_catalog(noaa_catalog_xml(base_url, "2026-12-09T05:46:04Z", 12, 4));
     run(&config).expect("sync after an update");
     assert_eq!(downloads(&server), 2);
+}
+
+#[test]
+fn a_cell_left_half_extracted_is_downloaded_again() {
+    // A zip whose first file extracts and whose second entry is refused,
+    // as a crash or a bad download part way through would leave things.
+    let half = build_zip(&[
+        ("ENC_ROOT/US5CA01M/US5CA01M.000", b"half"),
+        ("ENC_ROOT/../../escape.txt", b"refused"),
+    ]);
+    let server = MockHttpServer::start(half, build_cell_zip("US5FL01M", b"unused"));
+    let (chart_home, config) = ca_sync(&server);
+    let ca = chart_home.path().join("ENC/US_CA");
+    // An old zip date: the half-extracted folder is newer than it.
+    server.set_catalog(noaa_catalog_xml(
+        &server.base_url,
+        "2024-06-01T00:00:00Z",
+        12,
+        3,
+    ));
+
+    let error = run(&config).unwrap_err();
+    assert!(error.to_string().contains("US_CA"), "{error:#}");
+    assert!(ca.join("US5CA01M/US5CA01M.000").is_file());
+    assert_eq!(downloads(&server), 1);
+
+    // Same catalog, good zip: the cell is downloaded again, not taken as
+    // current because its folder exists.
+    server.set_ca_zip(build_cell_zip("US5CA01M", b"whole"));
+    run(&config).expect("sync with a good zip");
+    assert_eq!(downloads(&server), 2);
+    assert_eq!(
+        std::fs::read(ca.join("US5CA01M/US5CA01M.000")).unwrap(),
+        b"whole"
+    );
+}
+
+#[test]
+fn an_unreadable_catalog_cell_is_reported_and_the_rest_synced() {
+    let server = MockHttpServer::start(
+        build_cell_zip("US5CA01M", b"good-cell"),
+        build_cell_zip("US5FL01M", b"unused"),
+    );
+    let (chart_home, config) = ca_sync(&server);
+    let ca = chart_home.path().join("ENC/US_CA");
+    let base_url = &server.base_url;
+    server.set_catalog(format!(
+        r#"<catalog>
+  <cell><name>US5CA01M</name>
+    <zipfile_location>{base_url}/US5CA01M.zip</zipfile_location>
+    <zipfile_datetime_iso8601>2026-12-07T05:46:04Z</zipfile_datetime_iso8601>
+    <edtn>1</edtn><updn>0</updn></cell>
+  <cell><name>US5CA02M</name>
+    <zipfile_location>{base_url}/US5CA02M.zip</zipfile_location>
+    <zipfile_datetime_iso8601>not-a-date</zipfile_datetime_iso8601></cell>
+</catalog>"#
+    ));
+
+    let error = run(&config).unwrap_err();
+    assert!(
+        error.to_string().contains("chart source(s) failed: US_CA"),
+        "{error:#}"
+    );
+    assert_eq!(downloads(&server), 1);
+    assert_eq!(
+        std::fs::read(ca.join("US5CA01M/US5CA01M.000")).unwrap(),
+        b"good-cell"
+    );
+    let editions = std::fs::read_to_string(ca.join("enc-sync-editions.dat")).unwrap();
+    assert!(editions.contains("\nus5ca01m 1 0\n"), "{editions}");
 }
 
 #[cfg(not(windows))]

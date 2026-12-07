@@ -34,18 +34,17 @@ mod sources;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_env;
 
-use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread;
 
 use anyhow::{anyhow, bail, Result};
 
-pub use catalog::{parse_catalog, Cell, Edition};
+pub use catalog::{parse_catalog, Catalog, Cell, Edition, InvalidCell};
 pub use config::{home_dir, load_config, Config};
 pub use sources::ChartSource;
 
 use atomic_file::Stager;
-use charts::{cell_key, download_catalog, download_cell, Installed};
+use charts::{download_catalog, download_cell, Installed};
 use config::prepare_chart_dir;
 use logging::{routine, LogOptions};
 use opencpn::{reload_charts, OpenCpnOptions};
@@ -122,7 +121,13 @@ pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
                     }
                 };
                 match result {
-                    Ok(count) => updated += count,
+                    Ok(synced) => {
+                        updated += synced.updated;
+                        if let Some(error) = synced.failed {
+                            log::error!("Failed syncing {folder}: {error:#}");
+                            failed.push(folder.to_string());
+                        }
+                    }
                     Err(error) => {
                         log::error!("Failed syncing {folder}: {error:#}");
                         failed.push(folder.to_string());
@@ -146,6 +151,19 @@ pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
     finalize(failed)
 }
 
+/// What syncing one chart source did.
+#[derive(Debug, Default)]
+struct Synced {
+    /// Cells downloaded and installed.
+    updated: usize,
+    /// Cells that failed or could not be read from the catalog, if any. The
+    /// other cells were still synced.
+    failed: Option<anyhow::Error>,
+}
+
+/// Sync one chart source. An error means nothing was synced (for example
+/// the catalog could not be downloaded); failures of single cells are in
+/// [`Synced::failed`].
 fn sync_source(
     config: &Config,
     enc_root: &std::path::Path,
@@ -153,10 +171,11 @@ fn sync_source(
     options: RunOptions,
     log: LogOptions,
     stager: &Stager,
-) -> Result<usize> {
+) -> Result<Synced> {
     let chart_dir = source.chart_dir(enc_root);
     prepare_chart_dir(&chart_dir)?;
     let catalog_url = source.resolve_catalog_url(config);
+    let catalog_path = chart_dir.join(source.catalog_filename);
 
     if options.catalog_only {
         download_catalog(
@@ -166,20 +185,14 @@ fn sync_source(
             log,
             stager,
         )?;
-        return Ok(0);
+        return Ok(Synced::default());
     }
 
-    let mut installed = Installed::load(&chart_dir)?;
-    // Until editions are recorded here, the catalog the last run left behind
-    // tells which edition the installed cells are. Read it before it is
-    // replaced.
-    let previous = if installed.has_editions() {
-        BTreeMap::new()
-    } else {
-        previous_catalog(&chart_dir.join(source.catalog_filename))
-    };
+    // Load before the catalog is replaced: the first time, editions are
+    // seeded from the catalog the last run left.
+    let mut installed = Installed::load(&chart_dir, &catalog_path)?;
 
-    let catalog_path = download_catalog(
+    download_catalog(
         &catalog_url,
         &chart_dir,
         source.catalog_filename,
@@ -187,19 +200,24 @@ fn sync_source(
         stager,
     )?;
 
-    let cells = parse_catalog(&catalog_path)?;
+    let catalog = parse_catalog(&catalog_path)?;
     routine(
         log,
         &format!(
             "{} lists {} chart cells",
             source.catalog_filename,
-            cells.len()
+            catalog.cells.len()
         ),
     );
+    let mut cell_failed = Vec::new();
+    for invalid in &catalog.invalid {
+        log::error!("[{}] Skipping {invalid}", source.folder);
+        cell_failed.push(invalid.name.escape_debug().to_string());
+    }
 
     let mut pending = Vec::new();
-    for cell in cells {
-        if installed.is_current(&chart_dir, &cell, previous.get(&cell_key(&cell.name))) {
+    for cell in catalog.cells {
+        if installed.is_current(&chart_dir, &cell) {
             installed.record_current(&cell);
         } else {
             pending.push(cell);
@@ -207,21 +225,19 @@ fn sync_source(
     }
 
     if pending.is_empty() {
-        installed.save(&chart_dir, stager)?;
         routine(
             log,
             &format!("All cells up to date in {}", chart_dir.display()),
         );
-        return Ok(0);
+    } else {
+        log::info!(
+            "Downloading {} updated or new cells into {}",
+            pending.len(),
+            source.folder
+        );
     }
-
     let total = pending.len();
-    log::info!(
-        "Downloading {total} updated or new cells into {}",
-        source.folder
-    );
     let mut updated = 0usize;
-    let mut cell_failed = Vec::new();
     for (index, cell) in pending.into_iter().enumerate() {
         let edition = cell
             .edition
@@ -233,8 +249,7 @@ fn sync_source(
             cell.name,
             index + 1
         );
-        let download_result = download_cell(&chart_dir, &cell, stager);
-        match download_result {
+        match download_cell(&chart_dir, &cell, stager) {
             Ok(()) => {
                 installed.record_download(&cell);
                 updated += 1;
@@ -251,42 +266,28 @@ fn sync_source(
         }
     }
     installed.save(&chart_dir, stager)?;
-    if cell_failed.is_empty() {
-        return Ok(updated);
-    }
 
-    let preview: Vec<_> = cell_failed.iter().take(10).cloned().collect();
-    let mut message = format!(
-        "{} cell(s) failed in {}: {}",
-        cell_failed.len(),
-        source.folder,
-        preview.join(", ")
-    );
-    if cell_failed.len() > 10 {
-        message.push_str(&format!(" ... and {} more", cell_failed.len() - 10));
-    }
-    Err(anyhow!(message))
+    Ok(Synced {
+        updated,
+        failed: failed_cells(source.folder, &cell_failed),
+    })
 }
 
-/// The cells of the catalog a previous run left at `path`, by [`cell_key`];
-/// empty if there is none or it cannot be read.
-fn previous_catalog(path: &std::path::Path) -> BTreeMap<String, Cell> {
-    if !path.is_file() {
-        return BTreeMap::new();
+/// An error naming the cells in `failed`, at most 10, or `None`.
+fn failed_cells(folder: &str, failed: &[String]) -> Option<anyhow::Error> {
+    if failed.is_empty() {
+        return None;
     }
-    match parse_catalog(path) {
-        Ok(cells) => cells
-            .into_iter()
-            .map(|cell| (cell_key(&cell.name), cell))
-            .collect(),
-        Err(error) => {
-            log::warn!(
-                "Cannot read the previous catalog {}: {error:#}",
-                path.display()
-            );
-            BTreeMap::new()
-        }
+    let preview: Vec<_> = failed.iter().take(10).cloned().collect();
+    let mut message = format!(
+        "{} cell(s) failed in {folder}: {}",
+        failed.len(),
+        preview.join(", ")
+    );
+    if failed.len() > 10 {
+        message.push_str(&format!(" ... and {} more", failed.len() - 10));
     }
+    Some(anyhow!(message))
 }
 
 fn finalize(failed: Vec<String>) -> Result<()> {

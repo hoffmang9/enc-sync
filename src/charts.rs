@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use zip::read::ZipArchive;
 
 use crate::atomic_file::Stager;
-use crate::catalog::{Cell, Edition};
+use crate::catalog::{parse_catalog, Cell, Edition};
 use crate::logging::{routine, LogOptions};
 
 pub(crate) const UPDATE_DATA_FILENAME: &str = "chartdldr_pi.dat";
@@ -52,38 +52,21 @@ pub(crate) fn save_update_data(
     })
 }
 
-pub(crate) fn local_cell_mtime(chart_dir: &Path, cell_name: &str) -> Option<i64> {
-    fn mtime(path: &Path) -> Option<i64> {
-        path.metadata()
-            .ok()?
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|duration| duration.as_secs() as i64)
+/// Whether `chart_dir` has a folder for `cell_name`, in any letter case.
+pub(crate) fn cell_dir_exists(chart_dir: &Path, cell_name: &str) -> bool {
+    if chart_dir.join(cell_name).is_dir() {
+        return true;
     }
-
-    let direct = chart_dir.join(cell_name);
-    if direct.is_dir() {
-        return mtime(&direct);
-    }
-
-    let lower = cell_key(cell_name);
-    fs::read_dir(chart_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .find_map(|entry| {
-            if entry.file_type().ok()?.is_dir()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&lower)
-            {
-                mtime(&entry.path())
-            } else {
-                None
-            }
-        })
+    let Ok(entries) = fs::read_dir(chart_dir) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(cell_name)
+    })
 }
 
 /// What is known about the cells installed in one chart folder, and whether
@@ -100,57 +83,65 @@ pub(crate) struct Installed {
 }
 
 impl Installed {
-    pub(crate) fn load(chart_dir: &Path) -> Result<Self> {
-        Ok(Self {
+    /// Load what is installed in `chart_dir`.
+    ///
+    /// The first time (no `enc-sync-editions.dat` yet: the cells came from an
+    /// older enc-sync or from Chart Downloader), editions are seeded from
+    /// `previous_catalog`, the catalog the last run left in the folder. Read
+    /// it before it is replaced.
+    pub(crate) fn load(chart_dir: &Path, previous_catalog: &Path) -> Result<Self> {
+        let mut installed = Self {
             timestamps: load_update_data(chart_dir)?,
-            editions: load_editions(chart_dir)?,
             ..Self::default()
-        })
+        };
+        match load_editions(chart_dir)? {
+            Some(editions) => installed.editions = editions,
+            None => installed.seed_editions(&read_previous_catalog(previous_catalog)),
+        }
+        Ok(installed)
     }
 
-    /// Whether any cell's edition is recorded.
-    pub(crate) fn has_editions(&self) -> bool {
-        !self.editions.is_empty()
+    /// Record editions for cells installed before enc-sync recorded them.
+    ///
+    /// A cell gets the edition `previous` lists for it if its zip in
+    /// `chartdldr_pi.dat` is at least as new as `previous` lists. Editions
+    /// only go up, so that zip holds at least that edition; recording that
+    /// edition can at worst cause one extra download, never a missed one.
+    /// Other cells get no edition and are downloaded once.
+    fn seed_editions(&mut self, previous: &[Cell]) {
+        for cell in previous {
+            let Some(edition) = cell.edition else {
+                continue;
+            };
+            let key = cell_key(&cell.name);
+            let installed_zip = self.timestamps.get(&key).copied();
+            if !self.editions.contains_key(&key)
+                && installed_zip.is_some_and(|installed| installed >= cell.timestamp)
+            {
+                self.editions.insert(key, edition);
+                self.editions_changed = true;
+            }
+        }
     }
 
     /// Whether the installed copy of `cell` is current, so it need not be
-    /// downloaded. `previous` is the cell as listed in the catalog the last
-    /// run left behind, if any.
+    /// downloaded.
     ///
-    /// With an edition in the catalog (NOAA), the cell must be on disk and
-    /// its recorded edition must match; the zip date is ignored, since NOAA
-    /// rebuilds every zip each night. With no edition recorded (installed by
-    /// an older enc-sync or by Chart Downloader), the cell is current if its
-    /// zip is at least as new as the catalog's, or at least as new as the
-    /// previous catalog's and the edition has not changed since. Without an
-    /// edition in the catalog (IENC), only zip dates are compared.
-    pub(crate) fn is_current(
-        &self,
-        chart_dir: &Path,
-        cell: &Cell,
-        previous: Option<&Cell>,
-    ) -> bool {
+    /// With an edition in the catalog (NOAA), the cell's folder must exist
+    /// and its recorded edition must match; zip dates are ignored, since NOAA
+    /// rebuilds every zip each night. Without one (IENC), its zip date in
+    /// `chartdldr_pi.dat` must be at least the catalog's.
+    pub(crate) fn is_current(&self, chart_dir: &Path, cell: &Cell) -> bool {
         let key = cell_key(&cell.name);
-        let on_disk = local_cell_mtime(chart_dir, &cell.name);
-        let Some(edition) = cell.edition else {
-            return self
+        match cell.edition {
+            Some(edition) => {
+                self.editions.get(&key) == Some(&edition) && cell_dir_exists(chart_dir, &cell.name)
+            }
+            None => self
                 .timestamps
                 .get(&key)
-                .copied()
-                .or(on_disk)
-                .is_some_and(|local| local >= cell.timestamp);
-        };
-        let Some(mtime) = on_disk else {
-            return false;
-        };
-        if let Some(installed) = self.editions.get(&key) {
-            return *installed == edition;
+                .is_some_and(|&installed| installed >= cell.timestamp),
         }
-        let local = self.timestamps.get(&key).copied().unwrap_or(mtime);
-        local >= cell.timestamp
-            || previous.is_some_and(|previous| {
-                previous.edition == Some(edition) && local >= previous.timestamp
-            })
     }
 
     /// Record that the installed copy of `cell` is current. Its timestamp
@@ -196,12 +187,31 @@ impl Installed {
     }
 }
 
-pub(crate) fn load_editions(chart_dir: &Path) -> Result<BTreeMap<String, Edition>> {
-    let path = chart_dir.join(EDITIONS_FILENAME);
-    let mut editions = BTreeMap::new();
+/// The cells of the catalog at `path`; none if there is no catalog or it
+/// cannot be read.
+fn read_previous_catalog(path: &Path) -> Vec<Cell> {
     if !path.is_file() {
-        return Ok(editions);
+        return Vec::new();
     }
+    match parse_catalog(path) {
+        Ok(catalog) => catalog.cells,
+        Err(error) => {
+            log::warn!(
+                "Cannot read the previous catalog {}: {error:#}",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The recorded editions, or `None` if `enc-sync-editions.dat` does not exist.
+pub(crate) fn load_editions(chart_dir: &Path) -> Result<Option<BTreeMap<String, Edition>>> {
+    let path = chart_dir.join(EDITIONS_FILENAME);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut editions = BTreeMap::new();
     for line in fs::read_to_string(&path)?.lines() {
         if line.starts_with('#') {
             continue;
@@ -213,7 +223,7 @@ pub(crate) fn load_editions(chart_dir: &Path) -> Result<BTreeMap<String, Edition
             }
         }
     }
-    Ok(editions)
+    Ok(Some(editions))
 }
 
 pub(crate) fn save_editions(
@@ -327,18 +337,7 @@ fn zip_entry_rel_components(entry_name: &str) -> Result<Vec<Component<'_>>> {
 pub(crate) fn download_cell(chart_dir: &Path, cell: &Cell, stager: &Stager) -> Result<()> {
     // Extract from memory: no zip file is written to chart_dir.
     let bytes = fetch_url(&cell.url)?;
-    extract_enc_zip(Cursor::new(bytes), chart_dir, stager)?;
-
-    let cell_dir = chart_dir.join(&cell.name);
-    if cell_dir.is_dir() {
-        filetime::set_file_mtime(&cell_dir, file_time_from_timestamp(cell.timestamp))?;
-    }
-
-    Ok(())
-}
-
-fn file_time_from_timestamp(timestamp: i64) -> filetime::FileTime {
-    filetime::FileTime::from_unix_time(timestamp, 0)
+    extract_enc_zip(Cursor::new(bytes), chart_dir, stager)
 }
 
 #[cfg(test)]
@@ -409,36 +408,54 @@ mod tests {
         }
     }
 
+    /// Write a NOAA-style catalog listing `cells` as (name, zip timestamp,
+    /// edition) to `path`.
+    fn write_catalog(path: &Path, cells: &[(&str, i64, Option<Edition>)]) {
+        let body: String = cells
+            .iter()
+            .map(|(name, timestamp, edition)| {
+                let zip_date = chrono::DateTime::from_timestamp(*timestamp, 0)
+                    .unwrap()
+                    .to_rfc3339();
+                let edition = edition
+                    .map(|e| format!("<edtn>{}</edtn><updn>{}</updn>", e.edition, e.update))
+                    .unwrap_or_default();
+                format!(
+                    "<cell><name>{name}</name>\
+                     <zipfile_location>https://example.test/{name}.zip</zipfile_location>\
+                     <zipfile_datetime_iso8601>{zip_date}</zipfile_datetime_iso8601>\
+                     {edition}</cell>"
+                )
+            })
+            .collect();
+        fs::write(path, format!("<catalog>{body}</catalog>")).unwrap();
+    }
+
     #[test]
-    fn cells_without_an_edition_compare_zip_dates() {
+    fn cells_without_an_edition_compare_dates_in_chartdldr_pi_dat() {
         let dir = TempDir::new().unwrap();
         let chart_dir = dir.path();
         let cell = sample_cell("US5CA01M");
         let ts = cell.timestamp;
 
-        // Not installed.
-        assert!(!installed(&[], &[]).is_current(chart_dir, &cell, None));
-        // Recorded in chartdldr_pi.dat: current unless the catalog's zip is newer.
-        assert!(!installed(&[("us5ca01m", ts - 1)], &[]).is_current(chart_dir, &cell, None));
-        assert!(installed(&[("us5ca01m", ts)], &[]).is_current(chart_dir, &cell, None));
-        assert!(installed(&[("us5ca01m", ts + 1)], &[]).is_current(chart_dir, &cell, None));
+        assert!(!installed(&[], &[]).is_current(chart_dir, &cell));
+        assert!(!installed(&[("us5ca01m", ts - 1)], &[]).is_current(chart_dir, &cell));
+        assert!(installed(&[("us5ca01m", ts)], &[]).is_current(chart_dir, &cell));
+        assert!(installed(&[("us5ca01m", ts + 1)], &[]).is_current(chart_dir, &cell));
         // A recorded edition does not count without one in the catalog.
         assert!(
             !installed(&[("us5ca01m", ts - 1)], &[("us5ca01m", EDITION)])
-                .is_current(chart_dir, &cell, None)
+                .is_current(chart_dir, &cell)
         );
 
-        // Not recorded: the cell directory's modification time counts.
-        let cell_dir = chart_dir.join("us5ca01m");
-        fs::create_dir_all(&cell_dir).unwrap();
-        filetime::set_file_mtime(&cell_dir, file_time_from_timestamp(ts - 1)).unwrap();
-        assert!(!installed(&[], &[]).is_current(chart_dir, &cell, None));
-        filetime::set_file_mtime(&cell_dir, file_time_from_timestamp(ts)).unwrap();
-        assert!(installed(&[], &[]).is_current(chart_dir, &cell, None));
+        // A folder alone does not count, however new: it may be left over
+        // from an extraction that failed part way.
+        fs::create_dir_all(chart_dir.join("US5CA01M")).unwrap();
+        assert!(!installed(&[], &[]).is_current(chart_dir, &cell));
     }
 
     #[test]
-    fn cells_with_a_recorded_edition_compare_editions_not_zip_dates() {
+    fn cells_with_an_edition_need_their_folder_and_the_same_edition() {
         let dir = TempDir::new().unwrap();
         let chart_dir = dir.path();
         let old = 1_700_000_000;
@@ -447,76 +464,122 @@ mod tests {
         let current = installed(&[("us5ca01m", old)], &[("us5ca01m", EDITION)]);
 
         // Recorded, but the cell is not on disk.
-        assert!(!current.is_current(chart_dir, &cell, None));
-
-        fs::create_dir_all(chart_dir.join("US5CA01M")).unwrap();
-        assert!(current.is_current(chart_dir, &cell, None));
-
-        // A new update or a new edition is downloaded, whatever the zip date.
-        for edition in [
-            Edition {
-                edition: 12,
-                update: 4,
-            },
-            Edition {
-                edition: 13,
-                update: 0,
-            },
-        ] {
-            let changed = noaa_cell("US5CA01M", old, edition);
-            assert!(!current.is_current(chart_dir, &changed, None), "{edition}");
-        }
+        assert!(!current.is_current(chart_dir, &cell));
+        // The folder is found in any letter case.
+        fs::create_dir_all(chart_dir.join("us5ca01m")).unwrap();
+        assert!(current.is_current(chart_dir, &cell));
+        // Recorded in chartdldr_pi.dat only: no edition, so download.
+        assert!(!installed(&[("us5ca01m", old + 86_400)], &[]).is_current(chart_dir, &cell));
+        // A new update is downloaded, whatever the zip date.
+        let update = Edition {
+            edition: 12,
+            update: 4,
+        };
+        assert!(!current.is_current(chart_dir, &noaa_cell("US5CA01M", old, update)));
     }
 
     #[test]
-    fn cells_installed_before_editions_were_recorded() {
+    fn a_new_edition_at_update_0_is_downloaded() {
         let dir = TempDir::new().unwrap();
         let chart_dir = dir.path();
         fs::create_dir_all(chart_dir.join("US5CA01M")).unwrap();
-        let installed_at = 1_700_000_000;
-        let legacy = installed(&[("us5ca01m", installed_at)], &[]);
-        let previous = noaa_cell("US5CA01M", installed_at, EDITION);
-        let rebuilt = noaa_cell("US5CA01M", installed_at + 86_400, EDITION);
-
-        // The installed zip is at least as new as the catalog's.
-        let same_zip = noaa_cell("US5CA01M", installed_at, EDITION);
-        assert!(legacy.is_current(chart_dir, &same_zip, None));
-
-        // Newer zip, no previous catalog: download to be sure.
-        assert!(!legacy.is_current(chart_dir, &rebuilt, None));
-
-        // The previous catalog listed the same edition with a zip no newer
-        // than the installed one: current.
-        assert!(legacy.is_current(chart_dir, &rebuilt, Some(&previous)));
-        let earlier_previous = noaa_cell("US5CA01M", installed_at - 86_400, EDITION);
-        assert!(legacy.is_current(chart_dir, &rebuilt, Some(&earlier_previous)));
-
-        // The previous catalog's zip is newer than the installed one (for
-        // example after a catalog-only run): its edition proves nothing.
-        let later_previous = noaa_cell("US5CA01M", installed_at + 1, EDITION);
-        assert!(!legacy.is_current(chart_dir, &rebuilt, Some(&later_previous)));
-
-        // The edition changed since the previous catalog.
-        let new_edition = noaa_cell(
-            "US5CA01M",
-            installed_at + 86_400,
-            Edition {
-                edition: 12,
-                update: 4,
-            },
-        );
-        assert!(!legacy.is_current(chart_dir, &new_edition, Some(&previous)));
-
-        // The previous catalog had no edition for the cell.
-        let previous_without = Cell {
-            edition: None,
-            ..previous.clone()
+        let new_edition = Edition {
+            edition: 13,
+            update: 0,
         };
-        assert!(!legacy.is_current(chart_dir, &rebuilt, Some(&previous_without)));
+        let cell = noaa_cell("US5CA01M", 1_700_000_000, new_edition);
 
-        // Not on disk: downloaded, whatever the records say.
-        fs::remove_dir(chart_dir.join("US5CA01M")).unwrap();
-        assert!(!legacy.is_current(chart_dir, &same_zip, Some(&previous)));
+        // Installed: edition 12 update 3. Edition 13 starts again at update 0.
+        let old = installed(&[("us5ca01m", 1_700_000_000)], &[("us5ca01m", EDITION)]);
+        assert!(!old.is_current(chart_dir, &cell));
+        let new = installed(&[("us5ca01m", 1_700_000_000)], &[("us5ca01m", new_edition)]);
+        assert!(new.is_current(chart_dir, &cell));
+    }
+
+    #[test]
+    fn editions_are_seeded_from_the_previous_catalog_once() {
+        let dir = TempDir::new().unwrap();
+        let chart_dir = dir.path();
+        let previous = chart_dir.join("CA_ENCProdCat.xml");
+        let installed_at = 1_700_000_000;
+        let other = Edition {
+            edition: 12,
+            update: 4,
+        };
+        write_catalog(
+            &previous,
+            &[
+                // Installed from this catalog: seeded.
+                ("US5CA01M", installed_at, Some(EDITION)),
+                // Installed from an earlier catalog: seeded (at least that edition).
+                ("US5CA02M", installed_at - 86_400, Some(EDITION)),
+                // The catalog's zip is newer than the installed one (for
+                // example after a catalog-only run): not seeded.
+                ("US5CA03M", installed_at + 1, Some(EDITION)),
+                // Not in chartdldr_pi.dat, even with its folder on disk (a
+                // failed extraction leaves one): not seeded.
+                ("US5CA04M", installed_at, Some(EDITION)),
+                // No edition in the catalog: nothing to seed.
+                ("US5CA05M", installed_at, None),
+            ],
+        );
+        let dat = ["us5ca01m", "us5ca02m", "us5ca03m", "us5ca05m"]
+            .map(|key| format!("{key} {installed_at}\n"))
+            .concat();
+        fs::write(chart_dir.join(UPDATE_DATA_FILENAME), dat).unwrap();
+        for name in ["US5CA01M", "US5CA02M", "US5CA03M", "US5CA04M", "US5CA05M"] {
+            fs::create_dir_all(chart_dir.join(name)).unwrap();
+        }
+
+        let mut state = Installed::load(chart_dir, &previous).unwrap();
+        let seeded: Vec<_> = state.editions.keys().cloned().collect();
+        assert_eq!(seeded, ["us5ca01m", "us5ca02m"]);
+        assert_eq!(state.editions["us5ca01m"], EDITION);
+        assert!(state.editions_changed);
+
+        // Rebuilt overnight with the same edition: current. Changed: not.
+        let rebuilt = installed_at + 86_400;
+        assert!(state.is_current(chart_dir, &noaa_cell("US5CA01M", rebuilt, EDITION)));
+        assert!(state.is_current(chart_dir, &noaa_cell("US5CA02M", rebuilt, EDITION)));
+        assert!(!state.is_current(chart_dir, &noaa_cell("US5CA02M", rebuilt, other)));
+        assert!(!state.is_current(chart_dir, &noaa_cell("US5CA03M", rebuilt, EDITION)));
+        assert!(!state.is_current(chart_dir, &noaa_cell("US5CA04M", rebuilt, EDITION)));
+
+        // Once enc-sync-editions.dat exists, the previous catalog is not read
+        // again, even for cells it has no edition for.
+        state.save(chart_dir, &stager(chart_dir)).unwrap();
+        write_catalog(&previous, &[("US5CA03M", installed_at, Some(EDITION))]);
+        let reloaded = Installed::load(chart_dir, &previous).unwrap();
+        assert_eq!(reloaded.editions, state.editions);
+        assert!(!reloaded.editions_changed);
+    }
+
+    #[test]
+    fn seeding_never_replaces_a_recorded_edition() {
+        let mut state = installed(&[("us5ca01m", 200)], &[("us5ca01m", EDITION)]);
+        let other = Edition {
+            edition: 1,
+            update: 0,
+        };
+        state.seed_editions(&[noaa_cell("US5CA01M", 100, other)]);
+        assert_eq!(state.editions["us5ca01m"], EDITION);
+        assert!(!state.editions_changed);
+    }
+
+    #[test]
+    fn a_missing_or_broken_previous_catalog_seeds_nothing() {
+        let dir = TempDir::new().unwrap();
+        let chart_dir = dir.path();
+        fs::write(chart_dir.join(UPDATE_DATA_FILENAME), "us5ca01m 100\n").unwrap();
+        let previous = chart_dir.join("CA_ENCProdCat.xml");
+
+        let state = Installed::load(chart_dir, &previous).unwrap();
+        assert!(state.editions.is_empty());
+
+        fs::write(&previous, "<catalog><cell>").unwrap();
+        let state = Installed::load(chart_dir, &previous).unwrap();
+        assert!(state.editions.is_empty());
+        assert_eq!(state.timestamps["us5ca01m"], 100);
     }
 
     #[test]
@@ -553,9 +616,10 @@ mod tests {
         let stager = stager(chart_dir);
         let dat = chart_dir.join(UPDATE_DATA_FILENAME);
         let editions = chart_dir.join(EDITIONS_FILENAME);
+        let no_catalog = chart_dir.join("none.xml");
 
         // Nothing recorded, nothing written.
-        let mut state = Installed::load(chart_dir).unwrap();
+        let mut state = Installed::load(chart_dir, &no_catalog).unwrap();
         state.save(chart_dir, &stager).unwrap();
         assert!(!dat.exists() && !editions.exists());
 
@@ -588,7 +652,7 @@ mod tests {
         assert!(!dat.exists() && editions.is_file());
 
         // What was saved loads back.
-        let loaded = Installed::load(chart_dir).unwrap();
+        let loaded = Installed::load(chart_dir, &no_catalog).unwrap();
         assert_eq!(loaded.editions, state.editions);
     }
 
@@ -596,7 +660,7 @@ mod tests {
     fn editions_file_roundtrip_skips_comments_and_bad_lines() {
         let dir = TempDir::new().unwrap();
         let chart_dir = dir.path();
-        assert!(load_editions(chart_dir).unwrap().is_empty());
+        assert_eq!(load_editions(chart_dir).unwrap(), None);
 
         let mut editions = BTreeMap::new();
         editions.insert("us5ca01m".to_string(), EDITION);
@@ -611,37 +675,29 @@ mod tests {
         let text = fs::read_to_string(chart_dir.join(EDITIONS_FILENAME)).unwrap();
         assert!(text.starts_with("# "), "{text}");
         assert!(text.contains("\nus5ca01m 12 3\n"), "{text}");
-        assert_eq!(load_editions(chart_dir).unwrap(), editions);
+        assert_eq!(load_editions(chart_dir).unwrap(), Some(editions));
 
         fs::write(
             chart_dir.join(EDITIONS_FILENAME),
             "# comment\nUS5CA01M 12 3\nus5or02m 1\nus5wa01m x 2\nus5wa02m 1 2 3\n\n",
         )
         .unwrap();
-        let loaded = load_editions(chart_dir).unwrap();
+        let loaded = load_editions(chart_dir).unwrap().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded["us5ca01m"], EDITION);
     }
 
     #[test]
-    fn local_cell_mtime_finds_case_insensitive_directory() {
+    fn cell_dir_exists_in_any_letter_case_and_only_as_a_folder() {
         let dir = TempDir::new().unwrap();
         let chart_dir = dir.path();
-        let cell_dir = chart_dir.join("us5ca01m");
-        fs::create_dir_all(&cell_dir).unwrap();
-
-        let expected = 1_700_000_000_i64;
-        filetime::set_file_mtime(&cell_dir, file_time_from_timestamp(expected)).unwrap();
-
-        let mtime = local_cell_mtime(chart_dir, "US5CA01M").unwrap();
-        assert_eq!(mtime, expected);
-    }
-
-    #[test]
-    fn file_time_from_timestamp_roundtrip() {
-        let timestamp = 1_700_000_000_i64;
-        let ft = file_time_from_timestamp(timestamp);
-        assert_eq!(ft.unix_seconds(), timestamp);
+        assert!(!cell_dir_exists(chart_dir, "US5CA01M"));
+        fs::write(chart_dir.join("US5CA01M"), b"a file, not a folder").unwrap();
+        assert!(!cell_dir_exists(chart_dir, "US5CA01M"));
+        fs::create_dir_all(chart_dir.join("us5or02m")).unwrap();
+        assert!(cell_dir_exists(chart_dir, "US5OR02M"));
+        assert!(cell_dir_exists(chart_dir, "us5or02m"));
+        assert!(!cell_dir_exists(&chart_dir.join("missing"), "US5OR02M"));
     }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {

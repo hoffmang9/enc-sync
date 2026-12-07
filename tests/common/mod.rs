@@ -19,6 +19,21 @@ pub fn toml_path(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+/// A zip with `entries` as (name, contents), in order.
+#[allow(dead_code)]
+pub fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    {
+        let mut zip = ZipWriter::new(Cursor::new(&mut buffer));
+        for (name, contents) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    buffer
+}
+
 pub fn build_cell_zip(cell_name: &str, payload: &[u8]) -> Vec<u8> {
     let mut buffer = Vec::new();
     {
@@ -93,6 +108,7 @@ pub struct MockHttpServer {
     pub zip_downloads: Arc<AtomicUsize>,
     pub base_url: String,
     catalog: Arc<Mutex<String>>,
+    ca_zip: Arc<Mutex<Vec<u8>>>,
     _handle: JoinHandle<()>,
 }
 
@@ -105,6 +121,8 @@ impl MockHttpServer {
         let base_url = format!("http://127.0.0.1:{port}");
         let catalog = Arc::new(Mutex::new(catalog_xml(&base_url)));
         let served_catalog = catalog.clone();
+        let ca_zip = Arc::new(Mutex::new(ca_zip));
+        let served_ca_zip = ca_zip.clone();
         let server = tiny_http::Server::from_listener(listener, None).unwrap();
 
         let handle = thread::spawn(move || {
@@ -115,7 +133,8 @@ impl MockHttpServer {
                     tiny_http::Response::from_string(catalog).with_status_code(200)
                 } else if path.ends_with("US5CA01M.zip") {
                     counts.fetch_add(1, Ordering::SeqCst);
-                    tiny_http::Response::from_data(ca_zip.clone()).with_status_code(200)
+                    let zip = served_ca_zip.lock().unwrap().clone();
+                    tiny_http::Response::from_data(zip).with_status_code(200)
                 } else if path.ends_with("US5FL01M.zip") {
                     counts.fetch_add(1, Ordering::SeqCst);
                     tiny_http::Response::from_data(fl_zip.clone()).with_status_code(200)
@@ -130,8 +149,15 @@ impl MockHttpServer {
             zip_downloads,
             base_url,
             catalog,
+            ca_zip,
             _handle: handle,
         }
+    }
+
+    /// Serve `zip` as US5CA01M.zip from now on.
+    #[allow(dead_code)]
+    pub fn set_ca_zip(&self, zip: Vec<u8>) {
+        *self.ca_zip.lock().unwrap() = zip;
     }
 
     /// Serve `xml` as the CA catalog from now on.
@@ -173,6 +199,7 @@ impl MockHttpServer {
             zip_downloads,
             base_url,
             catalog: unused_catalog,
+            ca_zip: Arc::new(Mutex::new(Vec::new())),
             _handle: handle,
         }
     }

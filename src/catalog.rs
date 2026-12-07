@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
@@ -33,12 +33,48 @@ impl fmt::Display for Edition {
     }
 }
 
-pub fn parse_catalog(catalog_path: &Path) -> Result<Vec<Cell>> {
+/// The cells a catalog lists.
+#[derive(Debug, Default)]
+pub struct Catalog {
+    pub cells: Vec<Cell>,
+    /// Cells with an unusable name or date. They are neither downloaded nor
+    /// touched, and are reported as failures.
+    pub invalid: Vec<InvalidCell>,
+}
+
+/// A catalog cell that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidCell {
+    /// The name as the catalog gives it; may hold any characters.
+    pub name: String,
+    pub reason: String,
+}
+
+impl fmt::Display for InvalidCell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "catalog cell {:?}: {}", self.name, self.reason)
+    }
+}
+
+/// Whether `name` can be used as a cell's folder and file name: ENC cell
+/// names are 8 letters and digits; `_` and `-` are allowed too. Anything
+/// else (path separators, dots, spaces, line breaks) is refused.
+fn is_valid_cell_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Parse a NOAA ENC or USACE IENC product catalog. Malformed XML is an error;
+/// a cell with an unusable name or date goes to [`Catalog::invalid`] and the
+/// rest of the catalog is still read.
+pub fn parse_catalog(catalog_path: &Path) -> Result<Catalog> {
     let xml = fs::read_to_string(catalog_path)?;
     let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(true);
 
-    let mut cells = Vec::new();
+    let mut catalog = Catalog::default();
     let mut buf = Vec::new();
     let mut in_cell = false;
     let mut current: Option<CellBuilder> = None;
@@ -68,8 +104,10 @@ pub fn parse_catalog(catalog_path: &Path) -> Result<Vec<Cell>> {
                 match tag_name.as_str() {
                     "cell" | "Cell" => {
                         if let Some(builder) = current.take() {
-                            if let Some(cell) = builder.finish()? {
-                                cells.push(cell);
+                            match builder.finish() {
+                                Ok(Some(cell)) => catalog.cells.push(cell),
+                                Ok(None) => {}
+                                Err(invalid) => catalog.invalid.push(invalid),
                             }
                         }
                         in_cell = false;
@@ -89,7 +127,7 @@ pub fn parse_catalog(catalog_path: &Path) -> Result<Vec<Cell>> {
         buf.clear();
     }
 
-    Ok(cells)
+    Ok(catalog)
 }
 
 fn parse_catalog_timestamp(raw: &str) -> Result<i64> {
@@ -110,10 +148,15 @@ fn parse_catalog_timestamp(raw: &str) -> Result<i64> {
 /// `MM/DD/YYYY` and times as `HH:MM` (older ones `YYYY-MM-DD`, `HH:MM:SS`);
 /// the time may be empty.
 fn parse_ienc_timestamp(date: &str, time: &str) -> Result<i64> {
+    let raw_date = date;
     let date = ["%m/%d/%Y", "%Y-%m-%d"]
         .iter()
-        .find_map(|format| NaiveDate::parse_from_str(date.trim(), format).ok())
-        .with_context(|| format!("parsing IENC date '{date}'"))?;
+        .find_map(|format| NaiveDate::parse_from_str(raw_date.trim(), format).ok())
+        .with_context(|| format!("parsing IENC date '{raw_date}'"))?;
+    // chrono's %Y also takes "26" (the year 26); require a full year.
+    if date.year() < 1900 {
+        bail!("parsing IENC date '{raw_date}': expected a four-digit year");
+    }
     let time = if time.trim().is_empty() {
         NaiveTime::from_hms_opt(0, 0, 0).unwrap()
     } else {
@@ -189,15 +232,22 @@ impl CellBuilder {
         self.current_text.push_str(&value);
     }
 
-    fn finish(self) -> Result<Option<Cell>> {
-        if let Some(error) = self.timestamp_error {
-            let name = self.name.as_deref().unwrap_or("<unknown>");
-            return Err(error.context(format!("invalid timestamp for catalog cell {name}")));
-        }
-
+    /// The cell, `None` if the catalog entry has no name or no date at all,
+    /// or why it cannot be used.
+    fn finish(self) -> Result<Option<Cell>, InvalidCell> {
         let Some(name) = self.name else {
             return Ok(None);
         };
+        let invalid = |reason: String| InvalidCell {
+            name: name.clone(),
+            reason,
+        };
+        if !is_valid_cell_name(&name) {
+            return Err(invalid("not a valid ENC cell name".to_string()));
+        }
+        if let Some(error) = self.timestamp_error {
+            return Err(invalid(format!("{error:#}")));
+        }
 
         let url = if let Some(url) = self.url {
             url
@@ -210,7 +260,8 @@ impl CellBuilder {
         let timestamp = if let Some(timestamp) = self.timestamp {
             timestamp
         } else if let Some(date) = self.s57_date {
-            parse_ienc_timestamp(&date, self.s57_time.as_deref().unwrap_or(""))?
+            parse_ienc_timestamp(&date, self.s57_time.as_deref().unwrap_or(""))
+                .map_err(|error| invalid(format!("{error:#}")))?
         } else {
             return Ok(None);
         };
@@ -281,7 +332,9 @@ mod tests {
         )
         .unwrap();
 
-        let cells = parse_catalog(&catalog_path).unwrap();
+        let catalog = parse_catalog(&catalog_path).unwrap();
+        assert!(catalog.invalid.is_empty(), "{:?}", catalog.invalid);
+        let cells = catalog.cells;
         assert_eq!(cells.len(), 2);
 
         let ca = cells.iter().find(|c| c.name == "US5CA01M").unwrap();
@@ -320,6 +373,7 @@ mod tests {
 
         let editions: Vec<_> = parse_catalog(&catalog_path)
             .unwrap()
+            .cells
             .into_iter()
             .map(|cell| (cell.name, cell.edition))
             .collect();
@@ -339,28 +393,91 @@ mod tests {
     }
 
     #[test]
-    fn parse_catalog_reports_invalid_required_timestamp() {
+    fn unusable_cells_are_reported_and_the_rest_still_read() {
         let dir = TempDir::new().unwrap();
         let catalog_path = dir.path().join("ENCProdCat.xml");
-        fs::write(
-            &catalog_path,
-            r#"<?xml version="1.0"?>
-<catalog>
-  <cell>
-    <name>US5CA01M</name>
-    <zipfile_location>https://charts.noaa.gov/US5CA01M.zip</zipfile_location>
-    <zipfile_datetime_iso8601>not-a-date</zipfile_datetime_iso8601>
-  </cell>
-</catalog>
-"#,
-        )
-        .unwrap();
+        let noaa = |name: &str, timestamp: &str| {
+            format!(
+                "<cell><name>{name}</name>\
+                 <zipfile_location>https://charts.noaa.gov/x.zip</zipfile_location>\
+                 <zipfile_datetime_iso8601>{timestamp}</zipfile_datetime_iso8601>\
+                 </cell>"
+            )
+        };
+        let ienc = |name: &str, date: &str| {
+            format!(
+                "<Cell><name>{name}</name><s57_file>\
+                 <location>https://example.test/x.zip</location>\
+                 <date_posted>{date}</date_posted></s57_file></Cell>"
+            )
+        };
+        let xml = [
+            noaa("US5CA01M", "2026-12-07T05:46:04Z"),
+            noaa("US5CA02M", "not-a-date"),
+            ienc("U37AG001", "06/30/26"),
+            noaa("../../etc", "2026-12-07T05:46:04Z"),
+            noaa("US5CA03M&#10;us5ca04m 99 0", "2026-12-07T05:46:04Z"),
+            noaa("US5 CA05", "2026-12-07T05:46:04Z"),
+            noaa("US5CA06.000", "2026-12-07T05:46:04Z"),
+            ienc("U37AG002", "06/30/2026"),
+        ]
+        .concat();
+        fs::write(&catalog_path, format!("<catalog>{xml}</catalog>")).unwrap();
 
-        let error = parse_catalog(&catalog_path).unwrap_err();
-        assert!(
-            error.to_string().contains("invalid timestamp"),
-            "unexpected error: {error:#}"
+        let catalog = parse_catalog(&catalog_path).unwrap();
+        let names: Vec<_> = catalog
+            .cells
+            .iter()
+            .map(|cell| cell.name.as_str())
+            .collect();
+        assert_eq!(names, ["US5CA01M", "U37AG002"]);
+        let invalid: Vec<_> = catalog
+            .invalid
+            .iter()
+            .map(|cell| cell.name.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            [
+                "US5CA02M",
+                "U37AG001",
+                "../../etc",
+                "US5CA03M\nus5ca04m 99 0",
+                "US5 CA05",
+                "US5CA06.000"
+            ]
         );
+        let reasons: Vec<_> = catalog.invalid.iter().map(ToString::to_string).collect();
+        assert!(reasons[0].contains("not-a-date"), "{reasons:?}");
+        assert!(reasons[1].contains("four-digit year"), "{reasons:?}");
+        assert!(
+            reasons[2].contains("not a valid ENC cell name"),
+            "{reasons:?}"
+        );
+        // The name is escaped, so it cannot add lines to a log.
+        assert!(!reasons[3].contains('\n'), "{reasons:?}");
+    }
+
+    #[test]
+    fn cell_names_are_letters_digits_underscore_and_dash() {
+        for name in ["US5CA01M", "3UABUOYS", "u37ag001", "A_B-C"] {
+            assert!(is_valid_cell_name(name), "{name}");
+        }
+        let too_long = "A".repeat(65);
+        for name in [
+            "",
+            "..",
+            "a/b",
+            r"a\b",
+            "a.000",
+            "a b",
+            "a\nb",
+            "é",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_cell_name(name), "{name:?}");
+        }
+        assert!(is_valid_cell_name(&"A".repeat(64)));
     }
 
     #[test]
@@ -384,6 +501,10 @@ mod tests {
             expected - (9 * 3600 + 40 * 60)
         );
         assert!(parse_ienc_timestamp("30/06/2026", "").is_err());
+        // Not the year 26.
+        assert!(parse_ienc_timestamp("06/30/26", "").is_err());
+        assert!(parse_ienc_timestamp("0026-06-30", "").is_err());
+        assert!(parse_ienc_timestamp("06/30/1900", "").is_ok());
         assert!(parse_ienc_timestamp("06/30/2026", "9.40").is_err());
     }
 
@@ -425,7 +546,7 @@ mod tests {
         )
         .unwrap();
 
-        let cells = parse_catalog(&catalog_path).unwrap();
+        let cells = parse_catalog(&catalog_path).unwrap().cells;
         assert_eq!(cells.len(), 1);
         assert_eq!(
             cells[0].url,
@@ -459,7 +580,7 @@ mod tests {
         )
         .unwrap();
 
-        let cells = parse_catalog(&catalog_path).unwrap();
+        let cells = parse_catalog(&catalog_path).unwrap().cells;
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].name, "AR010001");
         assert_eq!(cells[0].url, "https://example.test/AR010001.zip");
