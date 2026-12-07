@@ -1,167 +1,34 @@
-use std::collections::BTreeMap;
+//! Extracting a cell zip into a chart folder, never outside it.
+
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{copy, Cursor, Read, Seek, Write};
+use std::io::{copy, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use zip::read::ZipArchive;
 
 use crate::atomic_file::Stager;
-use crate::catalog::Cell;
-use crate::logging::{routine, LogOptions};
 
-pub(crate) const UPDATE_DATA_FILENAME: &str = "chartdldr_pi.dat";
-const USER_AGENT: &str = "enc-sync/0.1";
+/// The folder NOAA and USACE cell zips put everything in.
 const ENC_ROOT: &str = "ENC_ROOT";
 
-pub(crate) fn cell_key(cell_name: &str) -> String {
-    cell_name.to_ascii_lowercase()
-}
-
-pub(crate) fn load_update_data(chart_dir: &Path) -> Result<BTreeMap<String, i64>> {
-    let path = chart_dir.join(UPDATE_DATA_FILENAME);
-    let mut data = BTreeMap::new();
-    if !path.is_file() {
-        return Ok(data);
-    }
-    for line in fs::read_to_string(&path)?.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            if let Ok(timestamp) = value.parse::<i64>() {
-                data.insert(cell_key(key), timestamp);
-            }
-        }
-    }
-    Ok(data)
-}
-
-pub(crate) fn save_update_data(
+/// Extract a cell zip into `chart_dir`, writing each file through `stager`.
+/// Fails on the first entry whose name would leave `chart_dir`.
+pub(super) fn extract_enc_zip(
+    zip: impl Read + Seek,
     chart_dir: &Path,
-    data: &BTreeMap<String, i64>,
     stager: &Stager,
 ) -> Result<()> {
-    let path = chart_dir.join(UPDATE_DATA_FILENAME);
-    stager.write(&path, |file| {
-        for (key, value) in data {
-            writeln!(file, "{key} {value}")?;
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn local_cell_mtime(chart_dir: &Path, cell_name: &str) -> Option<i64> {
-    fn mtime(path: &Path) -> Option<i64> {
-        path.metadata()
-            .ok()?
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|duration| duration.as_secs() as i64)
-    }
-
-    let direct = chart_dir.join(cell_name);
-    if direct.is_dir() {
-        return mtime(&direct);
-    }
-
-    let lower = cell_key(cell_name);
-    fs::read_dir(chart_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .find_map(|entry| {
-            if entry.file_type().ok()?.is_dir()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&lower)
-            {
-                mtime(&entry.path())
-            } else {
-                None
-            }
-        })
-}
-
-pub(crate) fn exists_locally(
-    chart_dir: &Path,
-    cell_name: &str,
-    update_data: &BTreeMap<String, i64>,
-) -> bool {
-    if update_data.contains_key(&cell_key(cell_name)) {
-        return true;
-    }
-    local_cell_mtime(chart_dir, cell_name).is_some()
-}
-
-pub(crate) fn needs_update(
-    chart_dir: &Path,
-    cell: &Cell,
-    update_data: &BTreeMap<String, i64>,
-) -> bool {
-    if !exists_locally(chart_dir, &cell.name, update_data) {
-        return true;
-    }
-    let key = cell_key(&cell.name);
-    let local_ts = update_data
-        .get(&key)
-        .copied()
-        .or_else(|| local_cell_mtime(chart_dir, &cell.name));
-    match local_ts {
-        None => true,
-        Some(local_ts) => cell.timestamp > local_ts,
-    }
-}
-
-fn fetch_url(url: &str) -> Result<Vec<u8>> {
-    let mut response = ureq::get(url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .with_context(|| format!("GET {url}"))?;
-    response
-        .body_mut()
-        .read_to_vec()
-        .with_context(|| format!("reading response body from {url}"))
-}
-
-pub(crate) fn download_catalog(
-    catalog_url: &str,
-    chart_dir: &Path,
-    catalog_filename: &str,
-    log: LogOptions,
-    stager: &Stager,
-) -> Result<PathBuf> {
-    let catalog_path = chart_dir.join(catalog_filename);
-
-    routine(log, &format!("Downloading catalog {catalog_url}"));
-    let catalog_url = catalog_url.to_string();
-    stager.write(&catalog_path, |file| {
-        file.write_all(&fetch_url(&catalog_url)?)?;
-        Ok(())
-    })?;
-    routine(log, &format!("Catalog saved to {}", catalog_path.display()));
-    Ok(catalog_path)
-}
-
-fn extract_enc_zip(zip: impl Read + Seek, target_dir: &Path, stager: &Stager) -> Result<()> {
-    fs::create_dir_all(target_dir)?;
-    let target_dir = target_dir
-        .canonicalize()
-        .unwrap_or_else(|_| target_dir.to_path_buf());
-
+    fs::create_dir_all(chart_dir)?;
     let mut archive = ZipArchive::new(zip)?;
-
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let entry_name = entry.name()?;
-        let rel = zip_entry_rel_path(&entry_name)?;
+        let rel = zip_entry_rel_path(&entry.name()?)?;
         if rel.as_os_str().is_empty() {
             continue;
         }
-
-        let dest = target_dir.join(&rel);
-
+        let dest = chart_dir.join(&rel);
         if entry.is_dir() {
             fs::create_dir_all(&dest)?;
             continue;
@@ -174,10 +41,13 @@ fn extract_enc_zip(zip: impl Read + Seek, target_dir: &Path, stager: &Stager) ->
             Ok(())
         })?;
     }
-
     Ok(())
 }
 
+/// Where the zip entry `entry_name` goes, relative to the chart folder,
+/// without a leading `ENC_ROOT`; empty for `ENC_ROOT` itself. Every part must
+/// be a plain file or folder name, so the result stays inside the chart
+/// folder: `..`, a root or a drive, even mid-path, is an error.
 fn zip_entry_rel_path(entry_name: &str) -> Result<PathBuf> {
     let mut components = Path::new(entry_name).components().peekable();
     if components.peek() == Some(&Component::Normal(OsStr::new(ENC_ROOT))) {
@@ -197,119 +67,15 @@ fn zip_entry_rel_path(entry_name: &str) -> Result<PathBuf> {
         .collect()
 }
 
-pub(crate) fn download_cell(chart_dir: &Path, cell: &Cell, stager: &Stager) -> Result<()> {
-    // Extract from memory: no zip file is written to chart_dir.
-    let bytes = fetch_url(&cell.url)?;
-    extract_enc_zip(Cursor::new(bytes), chart_dir, stager)?;
-
-    let cell_dir = chart_dir.join(&cell.name);
-    if cell_dir.is_dir() {
-        filetime::set_file_mtime(&cell_dir, file_time_from_timestamp(cell.timestamp))?;
-    }
-
-    Ok(())
-}
-
-fn file_time_from_timestamp(timestamp: i64) -> filetime::FileTime {
-    filetime::FileTime::from_unix_time(timestamp, 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::Cell;
     use std::fs::File;
+    use std::io::{Cursor, Write};
     use tempfile::TempDir;
 
     fn stager(target: &Path) -> Stager {
         Stager::for_target(target).unwrap()
-    }
-
-    fn sample_cell(name: &str) -> Cell {
-        Cell {
-            name: name.to_string(),
-            url: format!("https://example.test/{name}.zip"),
-            timestamp: 1_700_000_000,
-        }
-    }
-
-    #[test]
-    fn update_data_roundtrip_and_missing_file() {
-        let dir = TempDir::new().unwrap();
-        let chart_dir = dir.path();
-
-        let empty = load_update_data(chart_dir).unwrap();
-        assert!(empty.is_empty());
-
-        let mut data = BTreeMap::new();
-        data.insert("us5ca01m".to_string(), 1_700_000_000);
-        data.insert("us5or02m".to_string(), 1_700_000_001);
-        save_update_data(chart_dir, &data, &Stager::for_target(chart_dir).unwrap()).unwrap();
-
-        let loaded = load_update_data(chart_dir).unwrap();
-        assert_eq!(loaded, data);
-
-        let dat_path = chart_dir.join(UPDATE_DATA_FILENAME);
-        let text = fs::read_to_string(dat_path).unwrap();
-        assert!(text.contains("us5ca01m 1700000000"));
-    }
-
-    #[test]
-    fn needs_update_when_cell_missing_or_stale() {
-        let dir = TempDir::new().unwrap();
-        let chart_dir = dir.path();
-        let cell = sample_cell("US5CA01M");
-
-        let update_data = BTreeMap::new();
-        assert!(needs_update(chart_dir, &cell, &update_data));
-
-        let mut update_data = BTreeMap::new();
-        update_data.insert("us5ca01m".to_string(), cell.timestamp - 1);
-        assert!(needs_update(chart_dir, &cell, &update_data));
-
-        update_data.insert("us5ca01m".to_string(), cell.timestamp);
-        assert!(!needs_update(chart_dir, &cell, &update_data));
-
-        update_data.insert("us5ca01m".to_string(), cell.timestamp + 1);
-        assert!(!needs_update(chart_dir, &cell, &update_data));
-    }
-
-    #[test]
-    fn exists_locally_from_update_data_or_directory() {
-        let dir = TempDir::new().unwrap();
-        let chart_dir = dir.path();
-
-        let update_data = BTreeMap::new();
-        assert!(!exists_locally(chart_dir, "US5CA01M", &update_data));
-
-        let mut update_data = BTreeMap::new();
-        update_data.insert("us5ca01m".to_string(), 1);
-        assert!(exists_locally(chart_dir, "US5CA01M", &update_data));
-
-        update_data.clear();
-        fs::create_dir_all(chart_dir.join("us5ca01m")).unwrap();
-        assert!(exists_locally(chart_dir, "US5CA01M", &update_data));
-    }
-
-    #[test]
-    fn local_cell_mtime_finds_case_insensitive_directory() {
-        let dir = TempDir::new().unwrap();
-        let chart_dir = dir.path();
-        let cell_dir = chart_dir.join("us5ca01m");
-        fs::create_dir_all(&cell_dir).unwrap();
-
-        let expected = 1_700_000_000_i64;
-        filetime::set_file_mtime(&cell_dir, file_time_from_timestamp(expected)).unwrap();
-
-        let mtime = local_cell_mtime(chart_dir, "US5CA01M").unwrap();
-        assert_eq!(mtime, expected);
-    }
-
-    #[test]
-    fn file_time_from_timestamp_roundtrip() {
-        let timestamp = 1_700_000_000_i64;
-        let ft = file_time_from_timestamp(timestamp);
-        assert_eq!(ft.unix_seconds(), timestamp);
     }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {

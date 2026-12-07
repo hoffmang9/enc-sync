@@ -1,3 +1,9 @@
+//! Making OpenCPN load changed charts: ask a running OpenCPN to update its
+//! chart database in place, or start or restart it ([`restart`]).
+
+mod processes;
+mod restart;
+
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -9,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::Config;
+use restart::{bring_up, Host, SystemHost, Timing};
 
 /// How long to wait for `opencpn --remote --update_charts` to answer.
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -118,24 +125,6 @@ pub(crate) fn plan(opts: &OpenCpnOptions, outcome: Option<&RemoteUpdate>) -> Act
     }
 }
 
-/// Starts and restarts OpenCPN. A trait so tests can record the calls.
-trait Launcher {
-    fn start(&mut self, opencpn: &Path, rebuild_db: bool) -> Result<()>;
-    fn restart(&mut self, opencpn: &Path, rebuild_db: bool) -> Result<()>;
-}
-
-struct ProcessLauncher;
-
-impl Launcher for ProcessLauncher {
-    fn start(&mut self, opencpn: &Path, rebuild_db: bool) -> Result<()> {
-        start_opencpn(opencpn, rebuild_db)
-    }
-
-    fn restart(&mut self, opencpn: &Path, rebuild_db: bool) -> Result<()> {
-        restart_opencpn(opencpn, rebuild_db)
-    }
-}
-
 /// Make OpenCPN load changed charts, as configured (see [`plan`]).
 pub(crate) fn reload_charts(opts: &OpenCpnOptions) -> Result<()> {
     reload_charts_with(
@@ -148,17 +137,20 @@ pub(crate) fn reload_charts(opts: &OpenCpnOptions) -> Result<()> {
                 BUSY_RETRY_DELAY,
             )
         },
-        &mut ProcessLauncher,
+        SystemHost::new,
+        Timing::DEFAULT,
     )
 }
 
 /// [`reload_charts`] with the OpenCPN lookup, the in-place update request
-/// (including retries) and the launcher passed in.
-fn reload_charts_with(
+/// (including retries), the [`Host`] for the OpenCPN found, and the restart
+/// waits passed in.
+fn reload_charts_with<H: Host>(
     opts: &OpenCpnOptions,
     find: impl FnOnce() -> Option<PathBuf>,
     update: impl FnOnce(&Path) -> RemoteUpdate,
-    launcher: &mut impl Launcher,
+    host: impl FnOnce(&Path) -> H,
+    timing: Timing,
 ) -> Result<()> {
     if !opts.update_running && !opts.restart {
         log::info!("OpenCPN reload disabled in config; charts load on next start");
@@ -178,18 +170,19 @@ fn reload_charts_with(
         None => {}
     }
 
-    match plan(opts, outcome.as_ref()) {
+    let quit_running = match plan(opts, outcome.as_ref()) {
         Action::Leave => {
             if outcome != Some(RemoteUpdate::Started) {
                 log::info!(
                     "Leaving OpenCPN as it is; charts load at its next chart update or start"
                 );
             }
-            Ok(())
+            return Ok(());
         }
-        Action::Start => launcher.start(&opencpn, opts.rebuild_db),
-        Action::Restart => launcher.restart(&opencpn, opts.rebuild_db),
-    }
+        Action::Start => false,
+        Action::Restart => true,
+    };
+    bring_up(&mut host(&opencpn), quit_running, opts.rebuild_db, timing)
 }
 
 /// Call `request` until it returns something other than
@@ -301,54 +294,6 @@ pub(crate) fn classify_remote_update(exit_code: Option<i32>, stderr: &str) -> Re
     })
 }
 
-fn restart_opencpn(opencpn: &Path, rebuild_db: bool) -> Result<()> {
-    log::info!("Requesting running OpenCPN to quit");
-    let _ = Command::new(opencpn)
-        .args(["--remote", "-q"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    thread::sleep(Duration::from_secs(3));
-    start_opencpn(opencpn, rebuild_db)
-}
-
-fn start_opencpn(opencpn: &Path, rebuild_db: bool) -> Result<()> {
-    if rebuild_db {
-        log::info!("Starting OpenCPN with chart database rebuild (-D)");
-    } else {
-        log::info!("Starting OpenCPN");
-    }
-
-    if let Some(app) = macos_app_bundle(opencpn) {
-        let mut command = Command::new("open");
-        command.arg("-a").arg(app);
-        if rebuild_db {
-            command.args(["--args", "-D"]);
-        }
-        command.spawn()?;
-    } else {
-        let mut command = Command::new(opencpn);
-        if rebuild_db {
-            command.arg("-D");
-        }
-        command.spawn()?;
-    }
-
-    Ok(())
-}
-
-/// On macOS, the `.app` bundle containing `opencpn`, launched with `open -a`.
-fn macos_app_bundle(opencpn: &Path) -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    opencpn
-        .ancestors()
-        .find(|path| path.extension().is_some_and(|ext| ext == "app"))
-        .map(Path::to_path_buf)
-}
-
 fn find_opencpn(opts: &OpenCpnOptions) -> Option<PathBuf> {
     if let Some(path) = &opts.path {
         return Some(path.clone());
@@ -388,6 +333,7 @@ fn which_opencpn() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use restart::fake::{FakeOpenCpn, FAST};
 
     fn opts(update_running: bool, restart: bool) -> OpenCpnOptions {
         OpenCpnOptions {
@@ -436,34 +382,18 @@ mod tests {
         }
     }
 
-    /// Records what `reload_charts_with` did.
-    #[derive(Default)]
-    struct Recorder {
-        launches: Vec<(&'static str, bool)>,
-    }
-
-    impl Launcher for Recorder {
-        fn start(&mut self, _: &Path, rebuild_db: bool) -> Result<()> {
-            self.launches.push(("start", rebuild_db));
-            Ok(())
-        }
-
-        fn restart(&mut self, _: &Path, rebuild_db: bool) -> Result<()> {
-            self.launches.push(("restart", rebuild_db));
-            Ok(())
-        }
-    }
-
-    /// Runs `reload_charts_with` with OpenCPN found (or not) and the in-place
-    /// update returning `outcome`. Returns (looked up, requested, launches).
+    /// Runs `reload_charts_with` with OpenCPN found (or not), the in-place
+    /// update returning `outcome`, and a simulated OpenCPN with `running`
+    /// processes. Returns (looked up, requested, what OpenCPN was asked to do).
     fn reload(
         options: &OpenCpnOptions,
         found: bool,
         outcome: RemoteUpdate,
-    ) -> (bool, bool, Vec<(&'static str, bool)>) {
+        running: &[u32],
+    ) -> (bool, bool, Vec<String>) {
         let mut looked_up = false;
         let mut requested = false;
-        let mut recorder = Recorder::default();
+        let mut opencpn = FakeOpenCpn::new(running);
         reload_charts_with(
             options,
             || {
@@ -474,60 +404,75 @@ mod tests {
                 requested = true;
                 outcome
             },
-            &mut recorder,
+            |_| &mut opencpn,
+            FAST,
         )
         .unwrap();
-        (looked_up, requested, recorder.launches)
+        (looked_up, requested, opencpn.events)
     }
 
     #[test]
     fn reload_runs_the_planned_action() {
         use RemoteUpdate::{Busy, NotRunning, Started, Unsupported};
+        let none: Vec<String> = Vec::new();
 
         // Nothing enabled: OpenCPN is not even looked up.
         assert_eq!(
-            reload(&opts(false, false), true, Started),
-            (false, false, vec![])
+            reload(&opts(false, false), true, Started, &[100]),
+            (false, false, none.clone())
         );
         // Restart only: no in-place request.
         assert_eq!(
-            reload(&opts(false, true), true, Started),
-            (true, false, vec![("restart", true)])
+            reload(&opts(false, true), true, Started, &[100]),
+            (
+                true,
+                false,
+                vec!["quit".into(), "launch -D while []".into()]
+            )
         );
         // In-place update with restart fallback.
         assert_eq!(
-            reload(&opts(true, true), true, Started),
-            (true, true, vec![])
-        );
-        assert_eq!(reload(&opts(true, true), true, Busy), (true, true, vec![]));
-        assert_eq!(
-            reload(&opts(true, true), true, NotRunning),
-            (true, true, vec![("start", true)])
+            reload(&opts(true, true), true, Started, &[100]),
+            (true, true, none.clone())
         );
         assert_eq!(
-            reload(&opts(true, true), true, Unsupported),
-            (true, true, vec![("restart", true)])
+            reload(&opts(true, true), true, Busy, &[100]),
+            (true, true, none.clone())
+        );
+        assert_eq!(
+            reload(&opts(true, true), true, NotRunning, &[]),
+            (true, true, vec!["launch -D while []".into()])
+        );
+        // Not running by the in-place request, but running by the time it
+        // would be started: left alone.
+        assert_eq!(
+            reload(&opts(true, true), true, NotRunning, &[100]),
+            (true, true, none.clone())
+        );
+        assert_eq!(
+            reload(&opts(true, true), true, Unsupported, &[100]),
+            (true, true, vec!["quit".into(), "launch -D while []".into()])
         );
         // In-place update only.
         assert_eq!(
-            reload(&opts(true, false), true, NotRunning),
-            (true, true, vec![])
+            reload(&opts(true, false), true, NotRunning, &[]),
+            (true, true, none.clone())
         );
         assert_eq!(
-            reload(&opts(true, false), true, Unsupported),
-            (true, true, vec![])
+            reload(&opts(true, false), true, Unsupported, &[100]),
+            (true, true, none.clone())
         );
         // OpenCPN not found: nothing else happens.
         assert_eq!(
-            reload(&opts(true, true), false, Started),
-            (true, false, vec![])
+            reload(&opts(true, true), false, Started, &[100]),
+            (true, false, none)
         );
         // rebuild_chart_db is passed through.
         let mut no_rebuild = opts(false, true);
         no_rebuild.rebuild_db = false;
         assert_eq!(
-            reload(&no_rebuild, true, Started),
-            (true, false, vec![("restart", false)])
+            reload(&no_rebuild, true, Started, &[100]),
+            (true, false, vec!["quit".into(), "launch while []".into()])
         );
     }
 
@@ -635,20 +580,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_bundle_detection() {
-        let bundle = macos_app_bundle(Path::new(
-            "/Applications/OpenCPN.app/Contents/MacOS/OpenCPN",
-        ));
-        let plain = macos_app_bundle(Path::new("/usr/bin/opencpn"));
-        if cfg!(target_os = "macos") {
-            assert_eq!(bundle, Some(PathBuf::from("/Applications/OpenCPN.app")));
-        } else {
-            assert_eq!(bundle, None);
-        }
-        assert_eq!(plain, None);
-    }
-
-    #[test]
     fn configured_path_is_used_as_is() {
         let mut options = opts(true, true);
         options.path = Some(PathBuf::from("/opt/opencpn/bin/opencpn"));
@@ -719,7 +650,9 @@ mod tests {
             &dir,
             &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
         );
-        let outcome = request_within(opencpn, Duration::from_millis(500), Duration::from_secs(10));
+        // Long enough for the shell to write its PID file before it is killed,
+        // even on a loaded machine.
+        let outcome = request_within(opencpn, Duration::from_secs(2), Duration::from_secs(10));
         assert!(
             matches!(outcome, RemoteUpdate::Failed(ref detail) if detail.contains("did not answer")),
             "{outcome:?}"

@@ -39,14 +39,12 @@ use std::thread;
 
 use anyhow::{anyhow, bail, Result};
 
-pub use catalog::{parse_catalog, Cell};
+pub use catalog::{parse_catalog, Catalog, Cell, Edition, InvalidCell};
 pub use config::{home_dir, load_config, Config};
 pub use sources::ChartSource;
 
 use atomic_file::Stager;
-use charts::{
-    cell_key, download_catalog, download_cell, load_update_data, needs_update, save_update_data,
-};
+use charts::{download_catalog, download_cell, Installed};
 use config::prepare_chart_dir;
 use logging::{routine, LogOptions};
 use opencpn::{reload_charts, OpenCpnOptions};
@@ -123,7 +121,13 @@ pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
                     }
                 };
                 match result {
-                    Ok(count) => updated += count,
+                    Ok(synced) => {
+                        updated += synced.updated;
+                        if let Some(error) = synced.failed {
+                            log::error!("Failed syncing {folder}: {error:#}");
+                            failed.push(folder.to_string());
+                        }
+                    }
                     Err(error) => {
                         log::error!("Failed syncing {folder}: {error:#}");
                         failed.push(folder.to_string());
@@ -147,6 +151,19 @@ pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
     finalize(failed)
 }
 
+/// What syncing one chart source did.
+#[derive(Debug, Default)]
+struct Synced {
+    /// Cells downloaded and installed.
+    updated: usize,
+    /// Cells that failed or could not be read from the catalog, if any. The
+    /// other cells were still synced.
+    failed: Option<anyhow::Error>,
+}
+
+/// Sync one chart source. An error means nothing was synced (for example
+/// the catalog could not be downloaded); failures of single cells are in
+/// [`Synced::failed`].
 fn sync_source(
     config: &Config,
     enc_root: &std::path::Path,
@@ -154,64 +171,66 @@ fn sync_source(
     options: RunOptions,
     log: LogOptions,
     stager: &Stager,
-) -> Result<usize> {
+) -> Result<Synced> {
     let chart_dir = source.chart_dir(enc_root);
     prepare_chart_dir(&chart_dir)?;
-
-    let catalog_path = download_catalog(
-        &source.resolve_catalog_url(config),
-        &chart_dir,
-        source.catalog_filename,
-        log,
-        stager,
-    )?;
+    let catalog_url = source.resolve_catalog_url(config);
+    let catalog_path = chart_dir.join(source.catalog_filename);
 
     if options.catalog_only {
-        return Ok(0);
+        download_catalog(&catalog_url, &catalog_path, log, stager)?;
+        return Ok(Synced::default());
     }
 
-    let cells = parse_catalog(&catalog_path)?;
+    // Load before the catalog is replaced: the first time, editions are
+    // seeded from the catalog the last run left.
+    let mut installed = Installed::load(&chart_dir, &catalog_path)?;
+    download_catalog(&catalog_url, &catalog_path, log, stager)?;
+
+    let catalog = parse_catalog(&catalog_path)?;
     routine(
         log,
         &format!(
             "{} lists {} chart cells",
             source.catalog_filename,
-            cells.len()
+            catalog.cells.len()
         ),
     );
+    let mut cell_failed = Vec::new();
+    for invalid in &catalog.invalid {
+        log::error!("[{}] Skipping {invalid}", source.folder);
+        cell_failed.push(invalid.name.escape_debug().to_string());
+    }
 
-    let mut update_data = load_update_data(&chart_dir)?;
-    let pending: Vec<_> = cells
-        .into_iter()
-        .filter(|cell| needs_update(&chart_dir, cell, &update_data))
-        .collect();
-
+    let pending = installed.pending(catalog.cells);
     if pending.is_empty() {
         routine(
             log,
             &format!("All cells up to date in {}", chart_dir.display()),
         );
-        return Ok(0);
-    }
-
-    let total = pending.len();
-    log::info!(
-        "Downloading {total} updated or new cells into {}",
-        source.folder
-    );
-    let mut updated = 0usize;
-    let mut cell_failed = Vec::new();
-    for (index, cell) in pending.into_iter().enumerate() {
+    } else {
         log::info!(
-            "[{}] Downloading {} ({} of {total})",
+            "Downloading {} updated or new cells into {}",
+            pending.len(),
+            source.folder
+        );
+    }
+    let total = pending.len();
+    let mut updated = 0usize;
+    for (index, cell) in pending.into_iter().enumerate() {
+        let edition = cell
+            .edition
+            .map(|edition| format!(", {edition}"))
+            .unwrap_or_default();
+        log::info!(
+            "[{}] Downloading {} ({} of {total}{edition})",
             source.folder,
             cell.name,
             index + 1
         );
-        let download_result = download_cell(&chart_dir, &cell, stager);
-        match download_result {
+        match download_cell(&chart_dir, &cell, stager) {
             Ok(()) => {
-                update_data.insert(cell_key(&cell.name), cell.timestamp);
+                installed.record_download(&cell);
                 updated += 1;
             }
             Err(error) => {
@@ -225,24 +244,29 @@ fn sync_source(
             }
         }
     }
-    if updated > 0 {
-        save_update_data(&chart_dir, &update_data, stager)?;
-    }
-    if cell_failed.is_empty() {
-        return Ok(updated);
-    }
+    installed.save(&chart_dir, stager)?;
 
-    let preview: Vec<_> = cell_failed.iter().take(10).cloned().collect();
+    Ok(Synced {
+        updated,
+        failed: failed_cells(source.folder, &cell_failed),
+    })
+}
+
+/// An error naming the cells in `failed`, at most 10, or `None`.
+fn failed_cells(folder: &str, failed: &[String]) -> Option<anyhow::Error> {
+    if failed.is_empty() {
+        return None;
+    }
+    let preview: Vec<_> = failed.iter().take(10).cloned().collect();
     let mut message = format!(
-        "{} cell(s) failed in {}: {}",
-        cell_failed.len(),
-        source.folder,
+        "{} cell(s) failed in {folder}: {}",
+        failed.len(),
         preview.join(", ")
     );
-    if cell_failed.len() > 10 {
-        message.push_str(&format!(" ... and {} more", cell_failed.len() - 10));
+    if failed.len() > 10 {
+        message.push_str(&format!(" ... and {} more", failed.len() - 10));
     }
-    Err(anyhow!(message))
+    Some(anyhow!(message))
 }
 
 fn finalize(failed: Vec<String>) -> Result<()> {
