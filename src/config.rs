@@ -59,7 +59,43 @@ pub fn load_config(path: &Path) -> Result<Config> {
     let mut config: Config =
         toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
     config.chart_dir = validate_chart_dir(&config.chart_dir)?;
+    if let Some(path) = &config.opencpn_path {
+        config.opencpn_path = Some(validate_opencpn_path(path)?);
+    }
     Ok(config)
+}
+
+/// Expand `~` and require an existing file, so a typo fails before any
+/// download instead of after.
+fn validate_opencpn_path(path: &Path) -> Result<PathBuf> {
+    let expanded = expand_path(path)?;
+    if !expanded.is_file() {
+        bail!(
+            "opencpn_path {} does not exist or is not a file",
+            expanded.display()
+        );
+    }
+    Ok(expanded)
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl Config {
+    /// A config syncing nothing extra and never touching OpenCPN.
+    pub fn for_tests(chart_dir: PathBuf) -> Self {
+        Self {
+            chart_dir,
+            states: vec![],
+            regions: vec![],
+            coast_guard_districts: vec![],
+            all_enc: false,
+            inland: false,
+            catalog_base_url: None,
+            update_running_opencpn: false,
+            restart_opencpn: false,
+            rebuild_chart_db: false,
+            opencpn_path: None,
+        }
+    }
 }
 
 fn validate_chart_dir(path: &Path) -> Result<PathBuf> {
@@ -211,6 +247,8 @@ restart_opencpn = false
     fn load_config_parses_opencpn_reload_fields() {
         let dir = TempDir::new().unwrap();
         let chart_dir = dir.path().join("Charts");
+        let opencpn = dir.path().join("opencpn");
+        fs::write(&opencpn, b"").unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
@@ -218,9 +256,10 @@ restart_opencpn = false
                 r#"
 chart_dir = "{}"
 update_running_opencpn = false
-opencpn_path = "/opt/opencpn/bin/opencpn"
+opencpn_path = "{}"
 "#,
-                toml_path(&chart_dir)
+                toml_path(&chart_dir),
+                toml_path(&opencpn)
             ),
         )
         .unwrap();
@@ -228,10 +267,54 @@ opencpn_path = "/opt/opencpn/bin/opencpn"
         let config = load_config(&path).unwrap();
         assert!(!config.update_running_opencpn);
         assert!(config.restart_opencpn);
-        assert_eq!(
-            config.opencpn_path,
-            Some(PathBuf::from("/opt/opencpn/bin/opencpn"))
+        assert_eq!(config.opencpn_path, Some(opencpn));
+    }
+
+    #[test]
+    fn load_config_rejects_missing_opencpn_path() {
+        let dir = TempDir::new().unwrap();
+        let chart_dir = dir.path().join("Charts");
+        let missing = dir.path().join("no-such-opencpn");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+chart_dir = "{}"
+opencpn_path = "{}"
+"#,
+                toml_path(&chart_dir),
+                toml_path(&missing)
+            ),
+        )
+        .unwrap();
+
+        let error = load_config(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no-such-opencpn"),
+            "{error:#}"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn load_config_expands_tilde_in_opencpn_path() {
+        let dir = TempDir::new().unwrap();
+        let _home = crate::test_env::EnvGuard::override_home(dir.path());
+        fs::create_dir_all(dir.path().join("bin")).unwrap();
+        fs::write(dir.path().join("bin/opencpn"), b"").unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+chart_dir = "~/Charts"
+opencpn_path = "~/bin/opencpn"
+"#,
+        )
+        .unwrap();
+
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.opencpn_path, Some(dir.path().join("bin/opencpn")));
     }
 
     #[test]

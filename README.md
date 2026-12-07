@@ -207,8 +207,10 @@ When chart downloads succeed, enc-sync runs
 folders and updates its chart database in place, without a restart, the same
 as *Scan Charts and Update Database* in the chart settings. If OpenCPN reports
 it is busy (already updating, still starting, or its settings dialog is open),
-enc-sync retries a few times, 30 seconds apart. If nothing changed, a running
-OpenCPN is left alone.
+enc-sync retries 5 times, 30 seconds apart. If it is still busy after that,
+enc-sync leaves it running rather than restarting it in the middle of that
+work, and the charts load at its next chart update or start. If nothing
+changed, a running OpenCPN is left alone.
 
 `--update_charts` needs an OpenCPN build that has it. With an older OpenCPN, or
 when `update_running_opencpn = false`, enc-sync falls back to
@@ -216,13 +218,19 @@ when `update_running_opencpn = false`, enc-sync falls back to
 with `-D` to rebuild the chart database when `rebuild_chart_db` is set. When
 OpenCPN is not running, enc-sync starts it if `restart_opencpn` is set;
 otherwise the charts load on the next start. Set `opencpn_path` to use an
-OpenCPN executable that is not on `PATH` or in `/Applications`.
+OpenCPN executable that is not on `PATH` or in `/Applications`; enc-sync checks
+that it exists before downloading anything.
 
 `chart_dir` can live in a folder synced by iCloud Drive or similar (on macOS,
-`~/Documents` often is). enc-sync stages every download in the system temp
-directory and only renames finished files into `chart_dir`, so it leaves no
-zips or temporary files there for the sync service to turn into numbered
-conflict copies (`US5CA1KE 2.zip`). Avoid also running OpenCPN's Chart
+`~/Documents` often is). enc-sync extracts cell zips in memory, writes every
+file to a temporary file in the system temp directory, and only renames
+finished files into `chart_dir`, so it leaves no zips or temporary files there
+for the sync service to turn into numbered conflict copies (`US5CA1KE 2.zip`).
+At the start of each run it checks this works by renaming one small temporary
+file into `chart_dir/ENC` and removing it. If the system temp directory is on
+a different filesystem from `chart_dir`, so files cannot be renamed from it,
+enc-sync stages temporary files inside `chart_dir/ENC` instead and logs a
+warning. Avoid also running OpenCPN's Chart
 Downloader on the same folder: it writes temporary downloads and keeps cell
 zips inside `chart_dir`. With iCloud, consider marking the chart folder
 *Keep Downloaded* in Finder so charts are never offloaded while offline.

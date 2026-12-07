@@ -18,13 +18,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Upgrade note:** `update_running_opencpn` defaults to on, so existing
+  configs now try `opencpn --remote --update_charts` before anything else.
+  With an OpenCPN build that lacks it, enc-sync falls back to
+  `restart_opencpn` as before. Set `update_running_opencpn = false` to skip
+  the attempt.
 - `restart_opencpn` is now the fallback when the running OpenCPN cannot update
-  in place, or the only method when `update_running_opencpn = false`.
-- Cell files, catalogs and `chartdldr_pi.dat` are written to a temporary file
-  in the system temp directory and renamed into place, so a running OpenCPN
-  never reads a partly written file. Cell zips are extracted from memory.
-  enc-sync no longer writes zips or temporary files into `chart_dir`, which
-  iCloud Drive and similar services turn into numbered conflict copies.
+  in place, or the only method when `update_running_opencpn = false`. If
+  OpenCPN is still busy after the retries, enc-sync leaves it running instead
+  of restarting it.
+- `opencpn_path` is expanded and checked when the config is loaded, so a bad
+  path fails before any download.
+- Cell files, catalogs and `chartdldr_pi.dat` are written to a temporary file,
+  flushed, and renamed into place, so a running OpenCPN never reads a partly
+  written file. Cell zips are extracted from memory. Temporary files are
+  created in the system temp directory, so enc-sync no longer writes zips or
+  temporary files into `chart_dir`, which iCloud Drive and similar services
+  turn into numbered conflict copies. If the system temp directory is on a
+  different filesystem from `chart_dir`, temporary files are staged inside
+  `chart_dir/ENC` instead (decided once per run). Written files are mode 0644.
 
 ## [1.0.0-rc2] - 2026-06-01
 
