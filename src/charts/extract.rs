@@ -2,48 +2,31 @@
 
 use std::fs;
 use std::io::{copy, Read, Seek};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Result};
 use zip::read::ZipArchive;
 
 use crate::atomic_file::Stager;
 
+/// The folder NOAA and USACE cell zips put everything in.
 const ENC_ROOT: &str = "ENC_ROOT";
 
+/// Extract a cell zip into `chart_dir`, writing each file through `stager`.
+/// Fails on the first entry whose name would leave `chart_dir`.
 pub(super) fn extract_enc_zip(
     zip: impl Read + Seek,
-    target_dir: &Path,
+    chart_dir: &Path,
     stager: &Stager,
 ) -> Result<()> {
-    fs::create_dir_all(target_dir)?;
-    let target_dir = target_dir
-        .canonicalize()
-        .unwrap_or_else(|_| target_dir.to_path_buf());
-
+    fs::create_dir_all(chart_dir)?;
     let mut archive = ZipArchive::new(zip)?;
-
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let entry_name = entry.name()?;
-        let rel_components = zip_entry_rel_components(&entry_name)?;
-        if rel_components.is_empty() {
+        let Some(dest) = entry_path(chart_dir, &entry.name()?)? else {
             continue;
-        }
-
-        let mut dest = target_dir.clone();
-        for component in &rel_components {
-            match component {
-                Component::Normal(part) => dest.push(part),
-                Component::CurDir => {}
-                _ => bail!("zip entry escapes target dir: {}", entry_name),
-            }
-        }
-        if !dest.starts_with(&target_dir) {
-            bail!("zip entry escapes target dir: {}", entry_name);
-        }
-
-        if entry.is_dir() || entry_name.ends_with('/') {
+        };
+        if entry.is_dir() {
             fs::create_dir_all(&dest)?;
             continue;
         }
@@ -55,27 +38,30 @@ pub(super) fn extract_enc_zip(
             Ok(())
         })?;
     }
-
     Ok(())
 }
 
-fn zip_entry_rel_components(entry_name: &str) -> Result<Vec<Component<'_>>> {
-    let components: Vec<_> = Path::new(entry_name).components().collect();
-    for component in &components {
+/// Where the zip entry `name` goes in `chart_dir`, without a leading
+/// `ENC_ROOT`; `None` for `ENC_ROOT` itself. Only plain file and folder
+/// names are joined, so the result is always inside `chart_dir`: a name with
+/// `..`, a root or a drive is an error.
+fn entry_path(chart_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let mut parts = Vec::new();
+    for component in Path::new(name).components() {
         match component {
-            Component::Normal(_) | Component::CurDir => {}
-            _ => bail!("zip entry escapes target dir: {entry_name}"),
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
+            _ => bail!("zip entry escapes target dir: {name}"),
         }
     }
-    let rel = if matches!(
-        components.first(),
-        Some(Component::Normal(name)) if name.to_str() == Some(ENC_ROOT)
-    ) {
-        components[1..].to_vec()
-    } else {
-        components
-    };
-    Ok(rel)
+    if parts.first().is_some_and(|first| *first == ENC_ROOT) {
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let rel: PathBuf = parts.into_iter().collect();
+    Ok(Some(chart_dir.join(rel)))
 }
 
 #[cfg(test)]
@@ -87,6 +73,28 @@ mod tests {
 
     fn stager(target: &Path) -> Stager {
         Stager::for_target(target).unwrap()
+    }
+
+    #[test]
+    fn entry_paths_stay_in_the_chart_folder_without_enc_root() {
+        let charts = Path::new("charts");
+        let path = |name| entry_path(charts, name).map_err(|error| error.to_string());
+        let inside = |rel: &str| Ok(Some(charts.join(rel)));
+
+        assert_eq!(
+            path("ENC_ROOT/US5CA01M/US5CA01M.000"),
+            inside("US5CA01M/US5CA01M.000")
+        );
+        assert_eq!(path("./ENC_ROOT/./US5CA01M/"), inside("US5CA01M"));
+        // Only a leading ENC_ROOT is dropped.
+        assert_eq!(path("US5CA01M/ENC_ROOT/a"), inside("US5CA01M/ENC_ROOT/a"));
+        assert_eq!(path("3UABUOYS.000"), inside("3UABUOYS.000"));
+        assert_eq!(path("ENC_ROOT/"), Ok(None));
+        assert_eq!(path(""), Ok(None));
+        for escape in ["ENC_ROOT/../x", "../x", "/x", "ENC_ROOT/US5CA01M/../../x"] {
+            let error = path(escape).unwrap_err();
+            assert!(error.contains("escapes target dir"), "{escape}: {error}");
+        }
     }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
