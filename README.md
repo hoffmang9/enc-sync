@@ -26,11 +26,13 @@ archive for your platform from the
 
 Archives are named `enc-sync-<version>-<platform>.tar.gz` (or `.zip` on Windows). The
 current release line is **1.0.0-rc4** (fourth release candidate toward 1.0.0). After
-extracting, the binary is one directory deep inside the archive (for example
-`enc-sync-1.0.0-rc4-x86_64-unknown-linux-musl/enc-sync`). Each archive also includes
-this `README.md` for install and usage notes.
+extracting a `.tar.gz`, the binary is one directory deep, in a folder named for the
+platform without the version (for example
+`enc-sync-x86_64-unknown-linux-musl/enc-sync`). Each archive also includes this
+`README.md` for install and usage notes, `CHANGELOG.md` and `LICENSE`.
 
-Replace `<version>` below with the release you downloaded (for example `1.0.0-rc4`).
+Replace `<version>` below with the release you downloaded (for example `1.0.0-rc4`). It
+appears only in the archive name.
 
 ### Linux (x86_64 and Raspberry Pi aarch64)
 
@@ -40,14 +42,14 @@ These builds are statically linked with musl.
 
 ```bash
 tar xzf enc-sync-<version>-x86_64-unknown-linux-musl.tar.gz
-sudo install -m 755 enc-sync-<version>-x86_64-unknown-linux-musl/enc-sync /usr/local/bin/enc-sync
+sudo install -m 755 enc-sync-x86_64-unknown-linux-musl/enc-sync /usr/local/bin/enc-sync
 ```
 
 **aarch64 (Raspberry Pi 64-bit):**
 
 ```bash
 tar xzf enc-sync-<version>-aarch64-unknown-linux-musl.tar.gz
-sudo install -m 755 enc-sync-<version>-aarch64-unknown-linux-musl/enc-sync /usr/local/bin/enc-sync
+sudo install -m 755 enc-sync-aarch64-unknown-linux-musl/enc-sync /usr/local/bin/enc-sync
 ```
 
 No glibc version requirements — install to `/usr/local/bin` and run.
@@ -58,7 +60,7 @@ The macOS archive contains a universal binary (`x86_64` + `arm64`):
 
 ```bash
 tar xzf enc-sync-<version>-universal-apple-darwin.tar.gz
-install -m 755 enc-sync-<version>-universal-apple-darwin/enc-sync /usr/local/bin/enc-sync
+install -m 755 enc-sync-universal-apple-darwin/enc-sync /usr/local/bin/enc-sync
 ```
 
 #### Gatekeeper (unsigned binary)
@@ -69,7 +71,7 @@ after extracting:
 **Terminal (recommended):**
 
 ```bash
-xattr -d com.apple.quarantine enc-sync-<version>-universal-apple-darwin/enc-sync
+xattr -d com.apple.quarantine enc-sync-universal-apple-darwin/enc-sync
 ```
 
 **Finder:**
@@ -83,7 +85,8 @@ After that, run `enc-sync` normally from the terminal.
 ### Windows
 
 Extract the `.zip` and run `enc-sync.exe` from Command Prompt or PowerShell. The archive
-contains a top-level folder with the binary and this README.
+has no top-level folder: `enc-sync.exe`, this README, `CHANGELOG.md` and `LICENSE` are at
+its root, so extract it into a folder of its own.
 
 #### SmartScreen (unsigned executable)
 
