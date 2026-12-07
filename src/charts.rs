@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{copy, Cursor, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
@@ -154,24 +155,14 @@ fn extract_enc_zip(zip: impl Read + Seek, target_dir: &Path, stager: &Stager) ->
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let entry_name = entry.name()?;
-        let rel_components = zip_entry_rel_components(&entry_name)?;
-        if rel_components.is_empty() {
+        let rel = zip_entry_rel_path(&entry_name)?;
+        if rel.as_os_str().is_empty() {
             continue;
         }
 
-        let mut dest = target_dir.clone();
-        for component in &rel_components {
-            match component {
-                Component::Normal(part) => dest.push(part),
-                Component::CurDir => {}
-                _ => bail!("zip entry escapes target dir: {}", entry_name),
-            }
-        }
-        if !dest.starts_with(&target_dir) {
-            bail!("zip entry escapes target dir: {}", entry_name);
-        }
+        let dest = target_dir.join(&rel);
 
-        if entry.is_dir() || entry_name.ends_with('/') {
+        if entry.is_dir() {
             fs::create_dir_all(&dest)?;
             continue;
         }
@@ -187,23 +178,23 @@ fn extract_enc_zip(zip: impl Read + Seek, target_dir: &Path, stager: &Stager) ->
     Ok(())
 }
 
-fn zip_entry_rel_components(entry_name: &str) -> Result<Vec<Component<'_>>> {
-    let components: Vec<_> = Path::new(entry_name).components().collect();
-    for component in &components {
-        match component {
-            Component::Normal(_) | Component::CurDir => {}
-            _ => bail!("zip entry escapes target dir: {entry_name}"),
-        }
+fn zip_entry_rel_path(entry_name: &str) -> Result<PathBuf> {
+    let mut components = Path::new(entry_name).components().peekable();
+    if components.peek() == Some(&Component::Normal(OsStr::new(ENC_ROOT))) {
+        components.next();
     }
-    let rel = if matches!(
-        components.first(),
-        Some(Component::Normal(name)) if name.to_str() == Some(ENC_ROOT)
-    ) {
-        components[1..].to_vec()
-    } else {
-        components
-    };
-    Ok(rel)
+    components
+        .filter(|c| *c != Component::CurDir)
+        .map(|c| match c {
+            // Re-parse so `C:x` (a drive prefix on Windows) is rejected mid-path.
+            Component::Normal(p)
+                if matches!(Path::new(p).components().next(), Some(Component::Normal(_))) =>
+            {
+                Ok(p)
+            }
+            _ => bail!("zip entry escapes target dir: {entry_name}"),
+        })
+        .collect()
 }
 
 pub(crate) fn download_cell(chart_dir: &Path, cell: &Cell, stager: &Stager) -> Result<()> {
@@ -562,6 +553,8 @@ mod tests {
             ("..\\escape.txt", b"nope" as &[u8]),
             ("C:\\escape.txt", b"nope"),
             ("C:escape.txt", b"nope"),
+            ("ENC_ROOT/US5CA01M/C:escape.txt", b"nope"),
+            ("x/D:sub/escape.txt", b"nope"),
         ] {
             write_zip(&zip_path, &[entry]);
             let error = extract_enc_zip(
@@ -574,6 +567,85 @@ mod tests {
                 error.to_string().contains("escapes target dir"),
                 "expected rejection for {}, got: {error:#}",
                 entry.0
+            );
+        }
+    }
+
+    #[test]
+    fn extract_enc_zip_creates_directories_and_files() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("dirs.zip");
+        let chart_dir = dir.path().join("charts");
+        write_zip(
+            &zip_path,
+            &[
+                ("ENC_ROOT/US5CA01M/INFO/", &[]),
+                ("ENC_ROOT/US5CA01M/INFO/readme.txt", b"readme-content"),
+                ("ENC_ROOT/US5CA01M/EMPTY/", &[]),
+            ],
+        );
+
+        extract_enc_zip(
+            File::open(&zip_path).unwrap(),
+            &chart_dir,
+            &stager(dir.path()),
+        )
+        .unwrap();
+
+        let info_dir = chart_dir.join("US5CA01M/INFO");
+        assert!(info_dir.is_dir());
+        let readme = info_dir.join("readme.txt");
+        assert!(readme.is_file());
+        assert_eq!(fs::read(&readme).unwrap(), b"readme-content");
+        assert!(chart_dir.join("US5CA01M/EMPTY").is_dir());
+    }
+
+    #[test]
+    fn extract_enc_zip_skips_bare_enc_root_entries() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("bare-root.zip");
+        let chart_dir = dir.path().join("charts");
+        write_zip(
+            &zip_path,
+            &[
+                ("ENC_ROOT/", &[]),
+                ("ENC_ROOT", b"ignored"),
+                ("ENC_ROOT/US5CA01M/US5CA01M.000", b"chart-data"),
+            ],
+        );
+
+        extract_enc_zip(
+            File::open(&zip_path).unwrap(),
+            &chart_dir,
+            &stager(dir.path()),
+        )
+        .unwrap();
+
+        assert!(chart_dir.join("US5CA01M/US5CA01M.000").is_file());
+        assert_eq!(entry_names(&chart_dir), vec!["US5CA01M"]);
+    }
+
+    #[test]
+    fn zip_entry_rel_path_strips_root_and_rejects_escapes() {
+        assert_eq!(
+            zip_entry_rel_path("ENC_ROOT/US5CA01M/a.000").unwrap(),
+            Path::new("US5CA01M").join("a.000")
+        );
+        assert_eq!(
+            zip_entry_rel_path("./ENC_ROOT/x").unwrap(),
+            Path::new("ENC_ROOT").join("x")
+        );
+        assert_eq!(
+            zip_entry_rel_path("US5CA01M/./a").unwrap(),
+            Path::new("US5CA01M").join("a")
+        );
+        assert_eq!(zip_entry_rel_path("ENC_ROOT/").unwrap(), PathBuf::new());
+
+        for entry in ["../x", "a/../b", "/abs"] {
+            let error = zip_entry_rel_path(entry).unwrap_err();
+            assert!(
+                error.to_string().contains("escapes target dir"),
+                "expected rejection for {entry}, got: {error:#}"
             );
         }
     }
