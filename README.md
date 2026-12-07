@@ -214,10 +214,16 @@ nothing changed, a running OpenCPN is left alone.
 
 `--update_charts` needs an OpenCPN build that has it. With an older OpenCPN, or
 when `update_running_opencpn = false`, enc-sync falls back to
-`restart_opencpn`: it runs `opencpn --remote -q` and relaunches OpenCPN,
-with `-D` to rebuild the chart database when `rebuild_chart_db` is set. When
-OpenCPN is not running, enc-sync starts it if `restart_opencpn` is set;
-otherwise the charts load on the next start. Set `opencpn_path` to use an
+`restart_opencpn`: it runs `opencpn --remote -q`, waits up to 3 minutes for
+OpenCPN to exit (it saves its settings first, which can take over a minute),
+and starts it again, with `-D` to rebuild the chart database when
+`rebuild_chart_db` is set. It then checks that OpenCPN is running within 30
+seconds, and starts it once more if not. If OpenCPN has not exited after 3
+minutes, enc-sync leaves it running and reports an error instead of starting
+a second copy. When OpenCPN is not running, enc-sync starts it if
+`restart_opencpn` is set; otherwise the charts load on the next start.
+enc-sync finds OpenCPN among your processes by name (`opencpn`, or the name of
+the `opencpn_path` executable) using `ps`, or `tasklist` on Windows. Set `opencpn_path` to use an
 OpenCPN executable that is not on `PATH` or in `/Applications`; enc-sync checks
 that it exists before downloading anything.
 

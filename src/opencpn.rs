@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::Config;
 
@@ -18,6 +18,32 @@ const BUSY_ATTEMPTS: u32 = 5;
 const BUSY_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// How much of the end of the remote client's stderr is classified.
 const STDERR_TAIL: u64 = 64 * 1024;
+
+/// Waits when restarting OpenCPN. Documented in README.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Timing {
+    /// How long OpenCPN may take to exit after `opencpn --remote -q`. It saves
+    /// its settings and closes its charts first, which can take over a minute.
+    quit_timeout: Duration,
+    /// Pause between the old OpenCPN exiting and starting the new one.
+    settle: Duration,
+    /// How long a started OpenCPN may take to show up as a process.
+    start_timeout: Duration,
+    /// How often the processes are checked while waiting.
+    poll: Duration,
+}
+
+impl Timing {
+    const DEFAULT: Self = Self {
+        quit_timeout: Duration::from_secs(180),
+        settle: Duration::from_secs(2),
+        start_timeout: Duration::from_secs(30),
+        poll: Duration::from_secs(1),
+    };
+}
+
+/// How many times to start OpenCPN before giving up.
+const START_ATTEMPTS: u32 = 2;
 
 /// The OpenCPN settings of [`Config`] that decide how charts are reloaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,12 +154,282 @@ struct ProcessLauncher;
 
 impl Launcher for ProcessLauncher {
     fn start(&mut self, opencpn: &Path, rebuild_db: bool) -> Result<()> {
-        start_opencpn(opencpn, rebuild_db)
+        start_with(&mut SystemHost::new(opencpn, rebuild_db), Timing::DEFAULT)
     }
 
     fn restart(&mut self, opencpn: &Path, rebuild_db: bool) -> Result<()> {
-        restart_opencpn(opencpn, rebuild_db)
+        restart_with(&mut SystemHost::new(opencpn, rebuild_db), Timing::DEFAULT)
     }
+}
+
+/// This user's OpenCPN processes, and quitting and launching OpenCPN. A trait
+/// so tests can script them.
+trait Host {
+    /// The PIDs of this user's running OpenCPN processes.
+    fn running(&mut self) -> Result<Vec<u32>>;
+    /// Ask the running OpenCPN to quit.
+    fn quit(&mut self);
+    /// Launch OpenCPN.
+    fn launch(&mut self) -> Result<()>;
+}
+
+/// Quit the running OpenCPN, wait until it has exited, then start it again
+/// and check that it is running.
+///
+/// If OpenCPN does not exit within `timing.quit_timeout`, it is left running
+/// and an error returned: starting another while it is still exiting would
+/// at best do nothing (on macOS, `open` only brings the exiting app to the
+/// front) and leave OpenCPN down once it has gone.
+fn restart_with(host: &mut impl Host, timing: Timing) -> Result<()> {
+    let pids = host
+        .running()
+        .context("cannot tell whether OpenCPN is running, so not restarting it")?;
+    if pids.is_empty() {
+        log::info!("OpenCPN is not running");
+        return launch_and_check(host, timing);
+    }
+
+    log::info!("Asking OpenCPN to quit ({})", describe_pids(&pids));
+    host.quit();
+    let (exited, pids) = wait_for(host, timing.quit_timeout, timing.poll, |pids| {
+        pids.is_empty()
+    })
+    .context("checking whether OpenCPN has quit; it may need starting by hand")?;
+    if !exited {
+        bail!(
+            "OpenCPN ({}) did not quit within {}s, so it was not restarted; \
+             the charts load at its next chart update or start",
+            describe_pids(&pids),
+            timing.quit_timeout.as_secs()
+        );
+    }
+    log::info!("OpenCPN has quit");
+    thread::sleep(timing.settle);
+    launch_and_check(host, timing)
+}
+
+/// Start OpenCPN, unless it is already running, and check that it is running.
+fn start_with(host: &mut impl Host, timing: Timing) -> Result<()> {
+    let pids = host
+        .running()
+        .context("cannot tell whether OpenCPN is running, so not starting it")?;
+    if !pids.is_empty() {
+        log::info!(
+            "OpenCPN is already running ({}); not starting another",
+            describe_pids(&pids)
+        );
+        return Ok(());
+    }
+    launch_and_check(host, timing)
+}
+
+/// Launch OpenCPN and wait for its process, up to [`START_ATTEMPTS`] times.
+fn launch_and_check(host: &mut impl Host, timing: Timing) -> Result<()> {
+    let mut last_error = None;
+    for attempt in 1..=START_ATTEMPTS {
+        if attempt > 1 {
+            thread::sleep(timing.settle);
+        }
+        if let Err(error) = host.launch() {
+            log::warn!(
+                "Starting OpenCPN failed (attempt {attempt} of {START_ATTEMPTS}): {error:#}"
+            );
+            last_error = Some(error);
+            continue;
+        }
+        let (started, pids) = wait_for(host, timing.start_timeout, timing.poll, |pids| {
+            !pids.is_empty()
+        })?;
+        if started {
+            log::info!("OpenCPN is running ({})", describe_pids(&pids));
+            return Ok(());
+        }
+        log::warn!(
+            "OpenCPN did not start within {}s (attempt {attempt} of {START_ATTEMPTS})",
+            timing.start_timeout.as_secs()
+        );
+    }
+    let error =
+        anyhow::anyhow!("OpenCPN did not start after {START_ATTEMPTS} attempts; start it by hand");
+    Err(match last_error {
+        Some(cause) => cause.context(error),
+        None => error,
+    })
+}
+
+/// Check `host.running()` every `poll` until `done` accepts the PIDs or
+/// `timeout` has passed. Returns whether `done` accepted them, and the last
+/// PIDs seen.
+fn wait_for(
+    host: &mut impl Host,
+    timeout: Duration,
+    poll: Duration,
+    done: impl Fn(&[u32]) -> bool,
+) -> Result<(bool, Vec<u32>)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let pids = host.running()?;
+        if done(&pids) {
+            return Ok((true, pids));
+        }
+        if Instant::now() >= deadline {
+            return Ok((false, pids));
+        }
+        thread::sleep(poll);
+    }
+}
+
+fn describe_pids(pids: &[u32]) -> String {
+    let list: Vec<_> = pids.iter().map(u32::to_string).collect();
+    match pids.len() {
+        1 => format!("pid {}", list[0]),
+        _ => format!("pids {}", list.join(", ")),
+    }
+}
+
+/// The real [`Host`]: the OpenCPN at `opencpn`, found among this user's
+/// processes by name.
+struct SystemHost<'a> {
+    opencpn: &'a Path,
+    rebuild_db: bool,
+    names: Vec<String>,
+    /// OpenCPN when started directly rather than with `open` (not macOS).
+    child: Option<Child>,
+}
+
+impl<'a> SystemHost<'a> {
+    fn new(opencpn: &'a Path, rebuild_db: bool) -> Self {
+        Self {
+            opencpn,
+            rebuild_db,
+            names: process_names(opencpn),
+            child: None,
+        }
+    }
+}
+
+impl Host for SystemHost<'_> {
+    fn running(&mut self) -> Result<Vec<u32>> {
+        // Reap an OpenCPN this run started that has already exited, so it is
+        // not counted as running.
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.try_wait();
+        }
+        running_processes(&self.names)
+    }
+
+    fn quit(&mut self) {
+        let quit = Command::new(self.opencpn)
+            .args(["--remote", "-q"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("running OpenCPN")
+            .and_then(|child| wait_with_timeout(child, REMOTE_TIMEOUT));
+        if let Err(error) = quit {
+            log::warn!("Asking OpenCPN to quit failed: {error:#}");
+        }
+    }
+
+    fn launch(&mut self) -> Result<()> {
+        if let Some(child) = start_opencpn(self.opencpn, self.rebuild_db)? {
+            self.child = Some(child);
+        }
+        Ok(())
+    }
+}
+
+/// Process names that are OpenCPN: `opencpn`, and the name of the configured
+/// executable, normalized by [`process_name`].
+fn process_names(opencpn: &Path) -> Vec<String> {
+    let mut names = vec!["opencpn".to_string()];
+    let configured = process_name(&opencpn.to_string_lossy());
+    if !configured.is_empty() && !names.contains(&configured) {
+        names.push(configured);
+    }
+    names
+}
+
+/// A process's executable name, from a path or a bare name: the last path
+/// component, lowercase, without `.exe`.
+fn process_name(command: &str) -> String {
+    let name = command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command)
+        .trim()
+        .to_lowercase();
+    match name.strip_suffix(".exe") {
+        Some(stem) => stem.to_string(),
+        None => name,
+    }
+}
+
+/// The PIDs of this user's processes named one of `names`.
+#[cfg(unix)]
+fn running_processes(names: &[String]) -> Result<Vec<u32>> {
+    let uid = command_stdout(Command::new("id").arg("-u"))?;
+    let listing =
+        command_stdout(Command::new("ps").args(["-U", uid.trim(), "-o", "pid=,stat=,comm="]))?;
+    Ok(parse_ps(&listing, names))
+}
+
+/// The PIDs of the processes named one of `names`.
+#[cfg(windows)]
+fn running_processes(names: &[String]) -> Result<Vec<u32>> {
+    let listing = command_stdout(Command::new("tasklist").args(["/FO", "CSV", "/NH"]))?;
+    Ok(parse_tasklist(&listing, names))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn running_processes(_names: &[String]) -> Result<Vec<u32>> {
+    anyhow::bail!("listing processes is not supported on this platform")
+}
+
+/// Run `command` and return its standard output; an error if it fails.
+fn command_stdout(command: &mut Command) -> Result<String> {
+    let output = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .with_context(|| format!("running {command:?}"))?;
+    if !output.status.success() {
+        bail!("{command:?} failed: {}", output.status);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// PIDs from `ps -o pid=,stat=,comm=` output whose command is one of
+/// `names`, leaving out zombies. macOS prints the executable's path, Linux its
+/// name.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_ps(listing: &str, names: &[String]) -> Vec<u32> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let stat = fields.next()?;
+            let command = fields.collect::<Vec<_>>().join(" ");
+            let wanted = !stat.starts_with('Z') && names.contains(&process_name(&command));
+            wanted.then_some(pid)
+        })
+        .collect()
+}
+
+/// PIDs from `tasklist /FO CSV /NH` output whose image name is one of `names`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_tasklist(listing: &str, names: &[String]) -> Vec<u32> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.trim().trim_matches('"').split("\",\"");
+            let image = fields.next()?;
+            let pid = fields.next()?.parse().ok()?;
+            names.contains(&process_name(image)).then_some(pid)
+        })
+        .collect()
 }
 
 /// Make OpenCPN load changed charts, as configured (see [`plan`]).
@@ -301,19 +597,10 @@ pub(crate) fn classify_remote_update(exit_code: Option<i32>, stderr: &str) -> Re
     })
 }
 
-fn restart_opencpn(opencpn: &Path, rebuild_db: bool) -> Result<()> {
-    log::info!("Requesting running OpenCPN to quit");
-    let _ = Command::new(opencpn)
-        .args(["--remote", "-q"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    thread::sleep(Duration::from_secs(3));
-    start_opencpn(opencpn, rebuild_db)
-}
-
-fn start_opencpn(opencpn: &Path, rebuild_db: bool) -> Result<()> {
+/// Launch OpenCPN, with `-D` if `rebuild_db`. On macOS the app bundle is
+/// opened with `open -a`, which returns once it has launched; elsewhere the
+/// executable is started directly and returned.
+fn start_opencpn(opencpn: &Path, rebuild_db: bool) -> Result<Option<Child>> {
     if rebuild_db {
         log::info!("Starting OpenCPN with chart database rebuild (-D)");
     } else {
@@ -322,20 +609,29 @@ fn start_opencpn(opencpn: &Path, rebuild_db: bool) -> Result<()> {
 
     if let Some(app) = macos_app_bundle(opencpn) {
         let mut command = Command::new("open");
-        command.arg("-a").arg(app);
+        command.arg("-a").arg(&app);
         if rebuild_db {
             command.args(["--args", "-D"]);
         }
-        command.spawn()?;
+        let child = command
+            .stdin(Stdio::null())
+            .spawn()
+            .with_context(|| format!("running open -a {}", app.display()))?;
+        match wait_with_timeout(child, REMOTE_TIMEOUT)? {
+            Some(0) => Ok(None),
+            code => bail!("open -a {} failed (exit code {code:?})", app.display()),
+        }
     } else {
         let mut command = Command::new(opencpn);
         if rebuild_db {
             command.arg("-D");
         }
-        command.spawn()?;
+        let child = command
+            .stdin(Stdio::null())
+            .spawn()
+            .with_context(|| format!("running {}", opencpn.display()))?;
+        Ok(Some(child))
     }
-
-    Ok(())
 }
 
 /// On macOS, the `.app` bundle containing `opencpn`, launched with `open -a`.
@@ -719,7 +1015,9 @@ mod tests {
             &dir,
             &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
         );
-        let outcome = request_within(opencpn, Duration::from_millis(500), Duration::from_secs(10));
+        // Long enough for the shell to write its PID file before it is killed,
+        // even on a loaded machine.
+        let outcome = request_within(opencpn, Duration::from_secs(2), Duration::from_secs(10));
         assert!(
             matches!(outcome, RemoteUpdate::Failed(ref detail) if detail.contains("did not answer")),
             "{outcome:?}"
@@ -751,6 +1049,278 @@ mod tests {
         );
         let outcome = request_within(opencpn, Duration::from_secs(20), Duration::from_secs(4));
         assert_eq!(outcome, RemoteUpdate::NotRunning);
+    }
+
+    /// A simulated OpenCPN for [`Host`]: it exits some polls after being
+    /// asked to quit (or never), and each launch starts a process, does
+    /// nothing (as `open -a` does while the old app is still exiting), or
+    /// fails.
+    struct FakeOpenCpn {
+        running: Vec<u32>,
+        /// Polls of `running` after `quit` until it has exited; `None`: never.
+        exits_after: Option<u32>,
+        polls_since_quit: Option<u32>,
+        /// What each launch does, in order; launches past the end start a
+        /// process.
+        launches: std::collections::VecDeque<Result<bool, &'static str>>,
+        probe_fails: bool,
+        next_pid: u32,
+        events: Vec<String>,
+    }
+
+    impl FakeOpenCpn {
+        fn new(running: &[u32]) -> Self {
+            Self {
+                running: running.to_vec(),
+                exits_after: Some(0),
+                polls_since_quit: None,
+                launches: Default::default(),
+                probe_fails: false,
+                next_pid: 500,
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl Host for FakeOpenCpn {
+        fn running(&mut self) -> Result<Vec<u32>> {
+            if self.probe_fails {
+                bail!("ps failed");
+            }
+            if let Some(polls) = self.polls_since_quit.as_mut() {
+                *polls += 1;
+                if self.exits_after.is_some_and(|after| *polls > after) {
+                    self.running.clear();
+                    self.polls_since_quit = None;
+                }
+            }
+            Ok(self.running.clone())
+        }
+
+        fn quit(&mut self) {
+            self.events.push("quit".to_string());
+            self.polls_since_quit = Some(0);
+        }
+
+        fn launch(&mut self) -> Result<()> {
+            self.events.push(format!("launch while {:?}", self.running));
+            match self.launches.pop_front().unwrap_or(Ok(true)) {
+                Ok(true) => {
+                    self.running.push(self.next_pid);
+                    self.next_pid += 1;
+                    Ok(())
+                }
+                Ok(false) => Ok(()),
+                Err(error) => bail!(error),
+            }
+        }
+    }
+
+    const FAST: Timing = Timing {
+        quit_timeout: Duration::from_millis(60),
+        settle: Duration::ZERO,
+        start_timeout: Duration::from_millis(30),
+        poll: Duration::from_millis(1),
+    };
+
+    #[test]
+    fn restart_waits_for_opencpn_to_exit_before_starting_it() {
+        let mut opencpn = FakeOpenCpn::new(&[100]);
+        // Still running for the first 5 checks after being asked to quit.
+        opencpn.exits_after = Some(5);
+        restart_with(&mut opencpn, FAST).unwrap();
+        assert_eq!(opencpn.events, ["quit", "launch while []"]);
+        assert_eq!(opencpn.running, [500]);
+    }
+
+    #[test]
+    fn restart_leaves_opencpn_running_if_it_does_not_quit() {
+        let mut opencpn = FakeOpenCpn::new(&[100]);
+        opencpn.exits_after = None;
+        let started = Instant::now();
+        let error = restart_with(&mut opencpn, FAST).unwrap_err();
+        assert!(started.elapsed() >= FAST.quit_timeout);
+        let message = format!("{error:#}");
+        assert!(message.contains("did not quit within"), "{message}");
+        assert!(message.contains("pid 100"), "{message}");
+        assert_eq!(opencpn.events, ["quit"]);
+        assert_eq!(opencpn.running, [100]);
+    }
+
+    #[test]
+    fn restart_starts_opencpn_that_is_not_running() {
+        let mut opencpn = FakeOpenCpn::new(&[]);
+        restart_with(&mut opencpn, FAST).unwrap();
+        assert_eq!(opencpn.events, ["launch while []"]);
+        assert_eq!(opencpn.running, [500]);
+    }
+
+    #[test]
+    fn start_leaves_a_running_opencpn_alone() {
+        let mut opencpn = FakeOpenCpn::new(&[100]);
+        start_with(&mut opencpn, FAST).unwrap();
+        assert!(opencpn.events.is_empty(), "{:?}", opencpn.events);
+
+        let mut opencpn = FakeOpenCpn::new(&[]);
+        start_with(&mut opencpn, FAST).unwrap();
+        assert_eq!(opencpn.events, ["launch while []"]);
+        assert_eq!(opencpn.running, [500]);
+    }
+
+    #[test]
+    fn nothing_is_quit_or_started_if_processes_cannot_be_listed() {
+        for restart in [true, false] {
+            let mut opencpn = FakeOpenCpn::new(&[100]);
+            opencpn.probe_fails = true;
+            let result = if restart {
+                restart_with(&mut opencpn, FAST)
+            } else {
+                start_with(&mut opencpn, FAST)
+            };
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(
+                message.contains("cannot tell whether OpenCPN is running"),
+                "{message}"
+            );
+            assert!(message.contains("ps failed"), "{message}");
+            assert!(opencpn.events.is_empty(), "{:?}", opencpn.events);
+        }
+    }
+
+    #[test]
+    fn a_launch_that_starts_nothing_is_retried_once() {
+        // The first launch starts nothing, the second does.
+        let mut opencpn = FakeOpenCpn::new(&[]);
+        opencpn.launches = [Ok(false), Ok(true)].into();
+        start_with(&mut opencpn, FAST).unwrap();
+        assert_eq!(opencpn.events, ["launch while []", "launch while []"]);
+        assert_eq!(opencpn.running, [500]);
+
+        // Neither does: an error, after waiting for each.
+        let mut opencpn = FakeOpenCpn::new(&[]);
+        opencpn.launches = [Ok(false), Ok(false), Ok(true)].into();
+        let started = Instant::now();
+        let message = format!("{:#}", start_with(&mut opencpn, FAST).unwrap_err());
+        assert!(started.elapsed() >= FAST.start_timeout * 2);
+        assert!(
+            message.contains("did not start after 2 attempts"),
+            "{message}"
+        );
+        assert_eq!(opencpn.events.len(), 2, "{:?}", opencpn.events);
+        assert!(opencpn.running.is_empty());
+    }
+
+    #[test]
+    fn a_failed_launch_is_retried_once() {
+        let mut opencpn = FakeOpenCpn::new(&[]);
+        opencpn.launches = [Err("open failed"), Ok(true)].into();
+        start_with(&mut opencpn, FAST).unwrap();
+        assert_eq!(opencpn.running, [500]);
+
+        let mut opencpn = FakeOpenCpn::new(&[]);
+        opencpn.launches = [Err("open failed"), Err("open failed again")].into();
+        let message = format!("{:#}", start_with(&mut opencpn, FAST).unwrap_err());
+        assert!(
+            message.contains("did not start after 2 attempts"),
+            "{message}"
+        );
+        assert!(message.contains("open failed again"), "{message}");
+        assert_eq!(opencpn.events.len(), 2, "{:?}", opencpn.events);
+    }
+
+    #[test]
+    fn restart_timing_matches_the_readme() {
+        // README.md: waits up to 3 minutes for OpenCPN to quit, then checks
+        // it started within 30 seconds, trying twice.
+        assert_eq!(
+            Timing::DEFAULT,
+            Timing {
+                quit_timeout: Duration::from_secs(180),
+                settle: Duration::from_secs(2),
+                start_timeout: Duration::from_secs(30),
+                poll: Duration::from_secs(1),
+            }
+        );
+        assert_eq!(START_ATTEMPTS, 2);
+    }
+
+    #[test]
+    fn process_names_cover_opencpn_and_the_configured_executable() {
+        for path in [
+            "/Applications/OpenCPN.app/Contents/MacOS/OpenCPN",
+            "/usr/bin/opencpn",
+            r"C:\Program Files (x86)\OpenCPN\opencpn.exe",
+            "opencpn",
+        ] {
+            assert_eq!(process_names(Path::new(path)), ["opencpn"], "{path}");
+        }
+        assert_eq!(
+            process_names(Path::new("/opt/opencpn/bin/opencpn-dev")),
+            ["opencpn", "opencpn-dev"]
+        );
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn ps_listing_finds_opencpn_by_name_and_skips_zombies() {
+        // macOS prints executable paths (with spaces), Linux bare names.
+        let listing = "  758 S    /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+39487 S    /Applications/OpenCPN.app/Contents/MacOS/OpenCPN
+39500 Z    /Applications/OpenCPN.app/Contents/MacOS/OpenCPN
+ 5000 S    /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)
+ 4242 Sl   opencpn
+ 4243 S    opencpn-helper
+ 4244 S    enc-sync
+not a process line
+";
+        assert_eq!(parse_ps(listing, &names(&["opencpn"])), [39487, 4242]);
+        assert_eq!(
+            parse_ps(listing, &names(&["claude helper (renderer)"])),
+            [5000]
+        );
+        assert!(parse_ps("", &names(&["opencpn"])).is_empty());
+    }
+
+    #[test]
+    fn tasklist_listing_finds_opencpn_by_image_name() {
+        let listing = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r
+\"opencpn.exe\",\"1234\",\"Console\",\"1\",\"150,000 K\"\r
+\"OpenCPN.EXE\",\"1235\",\"Console\",\"1\",\"1 K\"\r
+\"opencpn-helper.exe\",\"1236\",\"Console\",\"1\",\"1 K\"\r
+INFO: No tasks are running which match the specified criteria.\r
+";
+        assert_eq!(parse_tasklist(listing, &names(&["opencpn"])), [1234, 1235]);
+    }
+
+    /// A long-running process with a known name, and that name.
+    fn long_running_process() -> (Child, &'static str) {
+        let (program, args, name): (&str, &[&str], &str) = if cfg!(windows) {
+            ("ping", &["-n", "60", "127.0.0.1"], "ping")
+        } else {
+            ("sleep", &["60"], "sleep")
+        };
+        let child = Command::new(program)
+            .args(args)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        (child, name)
+    }
+
+    #[test]
+    fn running_processes_lists_this_users_processes() {
+        let (mut child, name) = long_running_process();
+        let pid = child.id();
+        let found = running_processes(&names(&[name]));
+        let _ = child.kill();
+        let _ = child.wait();
+        let found = found.unwrap();
+        assert!(found.contains(&pid), "{pid} not in {found:?}");
+        let after = running_processes(&names(&[name])).unwrap();
+        assert!(!after.contains(&pid), "{pid} still in {after:?}");
     }
 
     #[test]

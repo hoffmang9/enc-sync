@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Restarting OpenCPN no longer leaves it closed. enc-sync waited a fixed 3
+  seconds after `opencpn --remote -q`; OpenCPN can take over a minute to exit,
+  and starting it while it was still exiting did nothing (on macOS `open -a`
+  only brought the exiting app to the front). enc-sync now waits up to 3
+  minutes for the OpenCPN process to exit, starts it, checks within 30 seconds
+  that it is running, and starts it once more if not. If OpenCPN does not exit
+  in time, it is left running and the run reports an error. When starting an
+  OpenCPN that is not running, enc-sync does not start a second one if it has
+  meanwhile appeared.
+
 ## [1.0.0-rc3] - 2026-12-06
 
 ### Added
