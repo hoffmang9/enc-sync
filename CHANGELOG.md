@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The README's install commands now use the folder the archives actually
+  contain, `enc-sync-<platform>/` (no version). They pointed at
+  `enc-sync-<version>-<platform>/`, which does not exist, so the `install` and
+  `xattr` steps failed as written. The README also now says the Windows `.zip`
+  has no top-level folder, and that each archive includes `CHANGELOG.md` and
+  `LICENSE`.
+
 ## [1.0.0-rc4] - 2026-12-07
 
 ### Fixed
