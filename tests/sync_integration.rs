@@ -113,6 +113,11 @@ fn fake_opencpn(dir: &TempDir, config: &mut enc_sync::Config) -> std::path::Path
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     config.update_running_opencpn = true;
     config.opencpn_path = Some(script);
+    // An empty data folder: a chart_reload plugin in a real OpenCPN on this
+    // machine must not answer instead of the fake.
+    let data_dir = dir.path().join("opencpn-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    config.opencpn_data_dir = Some(data_dir);
     calls
 }
 

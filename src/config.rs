@@ -31,7 +31,8 @@ pub struct Config {
     #[serde(default)]
     pub catalog_base_url: Option<String>,
     /// After charts change, ask a running OpenCPN to rescan its chart
-    /// directories in place (`opencpn --remote --update_charts`).
+    /// directories in place: through the chart_reload_pi plugin if it runs,
+    /// else with `opencpn --remote --update_charts`.
     #[serde(default = "default_true")]
     pub update_running_opencpn: bool,
     /// Quit and relaunch OpenCPN to load changed charts: always when
@@ -47,6 +48,11 @@ pub struct Config {
     /// `/Applications/OpenCPN.app/Contents/MacOS/OpenCPN`.
     #[serde(default)]
     pub opencpn_path: Option<PathBuf>,
+    /// OpenCPN's data folder (the one holding `opencpn.ini`), where the
+    /// chart_reload_pi plugin takes requests. Defaults to the platform's
+    /// usual folder; set it for `--configdir` or portable installs.
+    #[serde(default)]
+    pub opencpn_data_dir: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -61,6 +67,9 @@ pub fn load_config(path: &Path) -> Result<Config> {
     config.chart_dir = validate_chart_dir(&config.chart_dir)?;
     if let Some(path) = &config.opencpn_path {
         config.opencpn_path = Some(validate_opencpn_path(path)?);
+    }
+    if let Some(dir) = &config.opencpn_data_dir {
+        config.opencpn_data_dir = Some(expand_path(dir)?);
     }
     Ok(config)
 }
@@ -94,6 +103,7 @@ impl Config {
             restart_opencpn: false,
             rebuild_chart_db: false,
             opencpn_path: None,
+            opencpn_data_dir: None,
         }
     }
 }
