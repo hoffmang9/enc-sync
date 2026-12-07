@@ -27,10 +27,19 @@ impl Stager {
     /// Probes by renaming a temporary file from the system temp directory
     /// into `target_root` (and removing it). If that works, files are staged
     /// in the system temp directory. Only if the rename fails because the two
-    /// are on different filesystems are files staged in `target_root` itself.
-    /// Any other error, such as a read-only `target_root`, is returned.
+    /// are on different filesystems are files staged in `target_root` itself
+    /// (logged as a warning). Any other error, such as a read-only
+    /// `target_root`, is returned.
     pub(crate) fn for_target(target_root: &Path) -> Result<Self> {
-        Self::probe(&std::env::temp_dir(), target_root)
+        let stager = Self::probe(&std::env::temp_dir(), target_root)?;
+        if stager.dir() == target_root {
+            log::warn!(
+                "System temp directory is on another filesystem than {}; \
+                 staging downloads inside it",
+                target_root.display()
+            );
+        }
+        Ok(stager)
     }
 
     fn probe(candidate: &Path, target_root: &Path) -> Result<Self> {
@@ -44,7 +53,9 @@ impl Stager {
         let dest = target_root.join(name);
         let renamed = probe.persist(&dest).map(drop).map_err(|error| error.error);
         if renamed.is_ok() {
-            let _ = fs::remove_file(&dest);
+            if let Err(error) = fs::remove_file(&dest) {
+                log::warn!("Cannot remove probe file {}: {error}", dest.display());
+            }
         }
         let dir = staging_dir_after_probe(renamed, candidate, target_root)?;
         Ok(Self { dir })

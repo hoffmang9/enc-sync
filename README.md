@@ -207,10 +207,10 @@ When chart downloads succeed, enc-sync runs
 folders and updates its chart database in place, without a restart, the same
 as *Scan Charts and Update Database* in the chart settings. If OpenCPN reports
 it is busy (already updating, still starting, or its settings dialog is open),
-enc-sync retries 5 times, 30 seconds apart. If it is still busy after that,
-enc-sync leaves it running rather than restarting it in the middle of that
-work, and the charts load at its next chart update or start. If nothing
-changed, a running OpenCPN is left alone.
+enc-sync tries up to 5 times in all, 30 seconds apart. If it is still busy
+after that, enc-sync leaves it running rather than restarting it in the middle
+of that work, and the charts load at its next chart update or start. If
+nothing changed, a running OpenCPN is left alone.
 
 `--update_charts` needs an OpenCPN build that has it. With an older OpenCPN, or
 when `update_running_opencpn = false`, enc-sync falls back to

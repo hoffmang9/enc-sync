@@ -1,8 +1,8 @@
 use std::fmt;
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,14 +12,12 @@ use crate::Config;
 
 /// How long to wait for `opencpn --remote --update_charts` to answer.
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Attempts while a running OpenCPN reports its chart database busy.
+/// Attempts (first try plus retries) while a running OpenCPN reports its
+/// chart database busy, and the wait between them. Documented in README.md.
 const BUSY_ATTEMPTS: u32 = 5;
 const BUSY_RETRY_DELAY: Duration = Duration::from_secs(30);
-/// Most stderr kept from the remote client; the rest is read and dropped.
-const STDERR_LIMIT: u64 = 64 * 1024;
-/// After the client exits, how long to wait for the end of its stderr. A
-/// process it started could keep the pipe open indefinitely.
-const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How much of the end of the remote client's stderr is classified.
+const STDERR_TAIL: u64 = 64 * 1024;
 
 /// The OpenCPN settings of [`Config`] that decide how charts are reloaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,11 +218,19 @@ fn update_with_retries(
 
 fn request_update(opencpn: &Path, timeout: Duration) -> RemoteUpdate {
     log::info!("Asking running OpenCPN to update its chart database");
+    // stderr goes to an unnamed temporary file, not a pipe: the client can
+    // never block on a full pipe, and a process that keeps the file open
+    // after the client exits cannot delay or blank out its message.
+    let stderr = match tempfile::tempfile().and_then(|file| Ok((file.try_clone()?, file))) {
+        Ok(files) => files,
+        Err(error) => return RemoteUpdate::Failed(format!("cannot create stderr file: {error}")),
+    };
+    let (child_stderr, mut stderr) = stderr;
     let child = Command::new(opencpn)
         .args(["--remote", "--update_charts"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(child_stderr)
         .spawn();
     let child = match child {
         Ok(child) => child,
@@ -234,23 +240,19 @@ fn request_update(opencpn: &Path, timeout: Duration) -> RemoteUpdate {
     // tail_expr_drop_order lint (Rust 2024 drop-order change) in CI.
     let waited = wait_with_timeout(child, timeout);
     match waited {
-        Ok((code, stderr)) => classify_remote_update(code, &stderr),
+        Ok(code) => classify_remote_update(code, &read_tail(&mut stderr, STDERR_TAIL)),
         Err(error) => RemoteUpdate::Failed(format!("{error:#}")),
     }
 }
 
-/// Wait for `child`, killing it after `timeout`, and return its exit code and
-/// stderr. A stuck client would otherwise block an unattended run, for example
-/// if OpenCPN shows a dialog.
-///
-/// stderr is read on its own thread while waiting: a client writing more than
-/// a pipe buffer (64 KiB) would otherwise block and never exit.
-fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<(Option<i32>, String)> {
-    let stderr = child.stderr.take().map(spawn_stderr_reader);
+/// Wait for `child`, killing and reaping it after `timeout`, and return its
+/// exit code. A stuck client would otherwise block an unattended run, for
+/// example if OpenCPN shows a dialog.
+fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<Option<i32>> {
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait().context("waiting for OpenCPN")? {
-            break status;
+            return Ok(status.code());
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -258,43 +260,21 @@ fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<(Option<i32>
             anyhow::bail!("OpenCPN did not answer within {timeout:?}");
         }
         thread::sleep(Duration::from_millis(50));
-    };
-    let stderr = stderr
-        .and_then(|received| received.recv_timeout(STDERR_DRAIN_TIMEOUT).ok())
-        .unwrap_or_default();
-    Ok((status.code(), stderr))
+    }
 }
 
-/// Read `pipe` to the end on a detached thread, keeping the last
-/// [`STDERR_LIMIT`] bytes (the message that matters comes last). The thread
-/// is not joined, so a pipe held open by another process cannot block the
-/// caller.
-fn spawn_stderr_reader(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut pipe = pipe;
-        let limit = STDERR_LIMIT as usize;
-        let mut kept = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => {
-                    kept.extend_from_slice(&chunk[..read]);
-                    if kept.len() > 2 * limit {
-                        kept.drain(..kept.len() - limit);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
-        }
-        if kept.len() > limit {
-            kept.drain(..kept.len() - limit);
-        }
-        let _ = sender.send(String::from_utf8_lossy(&kept).into_owned());
-    });
-    receiver
+/// The last `limit` bytes of `file` as text (the message that matters comes
+/// last); empty if it cannot be read.
+fn read_tail(file: &mut File, limit: u64) -> String {
+    let mut tail = Vec::new();
+    let read = file
+        .seek(SeekFrom::End(0))
+        .and_then(|len| file.seek(SeekFrom::Start(len.saturating_sub(limit))))
+        .and_then(|_| file.take(limit).read_to_end(&mut tail));
+    match read {
+        Ok(_) => String::from_utf8_lossy(&tail).into_owned(),
+        Err(_) => String::new(),
+    }
 }
 
 /// Map the exit status and stderr of `opencpn --remote --update_charts`.
@@ -692,7 +672,7 @@ mod tests {
     /// hanging it) if it has not returned after `deadline`.
     #[cfg(unix)]
     fn request_within(opencpn: PathBuf, timeout: Duration, deadline: Duration) -> RemoteUpdate {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let _ = sender.send(request_update(&opencpn, timeout));
         });
@@ -713,19 +693,60 @@ mod tests {
              exit 1",
         );
         let outcome = request_within(opencpn, Duration::from_secs(20), Duration::from_secs(15));
-        // The last STDERR_LIMIT bytes are kept, so the final message counts.
+        // The end of stderr is classified, so the final message counts.
         assert_eq!(outcome, RemoteUpdate::Busy);
+    }
+
+    /// Whether a process with this PID exists (a zombie counts).
+    #[cfg(unix)]
+    fn process_exists(pid: &str) -> bool {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
     }
 
     #[cfg(unix)]
     #[test]
-    fn hung_client_is_killed_after_the_timeout() {
+    fn hung_client_is_killed_and_reaped_after_the_timeout() {
         let dir = tempfile::TempDir::new().unwrap();
-        let opencpn = fake_opencpn(&dir, "exec sleep 30");
+        let pid_file = dir.path().join("pid");
+        // exec keeps the PID, so the recorded PID is the client's.
+        let opencpn = fake_opencpn(
+            &dir,
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
         let outcome = request_within(opencpn, Duration::from_millis(500), Duration::from_secs(10));
         assert!(
             matches!(outcome, RemoteUpdate::Failed(ref detail) if detail.contains("did not answer")),
             "{outcome:?}"
         );
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = pid.trim();
+        // Neither running nor left as an unreaped zombie.
+        assert!(!process_exists(pid), "client {pid} still exists");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_held_open_by_another_process_keeps_the_message() {
+        // The client leaves a background process holding its stderr open.
+        let dir = tempfile::TempDir::new().unwrap();
+        let opencpn = fake_opencpn(
+            &dir,
+            "sleep 3 &\n\
+             echo 'No remote opencpn found. Giving up.' >&2\n\
+             exit 1",
+        );
+        let outcome = request_within(opencpn, Duration::from_secs(20), Duration::from_secs(15));
+        assert_eq!(outcome, RemoteUpdate::NotRunning);
+    }
+
+    #[test]
+    fn busy_retry_schedule_matches_the_readme() {
+        // README.md: "tries up to 5 times in all, 30 seconds apart".
+        assert_eq!(BUSY_ATTEMPTS, 5);
+        assert_eq!(BUSY_RETRY_DELAY, Duration::from_secs(30));
     }
 }

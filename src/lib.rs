@@ -74,13 +74,6 @@ pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
     prepare_chart_dir(&enc_root)?;
     // Decide once per run where temporary files are staged (see atomic_file).
     let stager = Stager::for_target(&enc_root)?;
-    if stager.dir() == enc_root.as_path() {
-        log::warn!(
-            "System temp directory is on another filesystem than {}; \
-             staging downloads inside it",
-            enc_root.display()
-        );
-    }
     let selected = select_sources(config)?;
     let log = LogOptions::from(options);
 
