@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc3] - 2026-12-06
+
 ### Added
 
 - `update_running_opencpn` (default on): after charts change, ask a running
@@ -37,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   turn into numbered conflict copies. If the system temp directory is on a
   different filesystem from `chart_dir`, temporary files are staged inside
   `chart_dir/ENC` instead (decided once per run). Written files are mode 0644.
+
+### Security
+
+- Update rustls to 0.23.46 and rustls-webpki to 0.103.16.
 
 ## [1.0.0-rc2] - 2026-06-01
 
