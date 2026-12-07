@@ -699,12 +699,14 @@ mod tests {
 
     /// Whether a process with this PID exists (a zombie counts).
     #[cfg(unix)]
-    fn process_exists(pid: &str) -> bool {
+    /// Panics if `kill -0` cannot be run, so the check never passes by default.
+    fn process_exists(pid: u32) -> bool {
         Command::new("kill")
-            .args(["-0", pid])
+            .args(["-0", &pid.to_string()])
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|status| status.success())
+            .expect("running `kill -0` to check for the process")
+            .success()
     }
 
     #[cfg(unix)]
@@ -722,24 +724,32 @@ mod tests {
             matches!(outcome, RemoteUpdate::Failed(ref detail) if detail.contains("did not answer")),
             "{outcome:?}"
         );
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        let pid = pid.trim();
-        // Neither running nor left as an unreaped zombie.
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("the fake client writes its PID file")
+            .trim()
+            .parse()
+            .expect("the PID file holds the client's PID");
+        // The check can see a live process (this test's own)...
+        assert!(process_exists(std::process::id()));
+        // ...and the client is neither running nor an unreaped zombie.
         assert!(!process_exists(pid), "client {pid} still exists");
     }
 
     #[cfg(unix)]
     #[test]
     fn stderr_held_open_by_another_process_keeps_the_message() {
-        // The client leaves a background process holding its stderr open.
+        // The client leaves a background process holding its stderr open for
+        // 20 s, longer than the deadline below. Reading stderr to its end (as
+        // a pipe reader does) would wait for that process and miss the
+        // deadline, or give up and lose the message.
         let dir = tempfile::TempDir::new().unwrap();
         let opencpn = fake_opencpn(
             &dir,
-            "sleep 3 &\n\
+            "sleep 20 &\n\
              echo 'No remote opencpn found. Giving up.' >&2\n\
              exit 1",
         );
-        let outcome = request_within(opencpn, Duration::from_secs(20), Duration::from_secs(15));
+        let outcome = request_within(opencpn, Duration::from_secs(20), Duration::from_secs(4));
         assert_eq!(outcome, RemoteUpdate::NotRunning);
     }
 
