@@ -215,15 +215,7 @@ fn sync_source(
         cell_failed.push(invalid.name.escape_debug().to_string());
     }
 
-    let mut pending = Vec::new();
-    for cell in catalog.cells {
-        if installed.is_current(&chart_dir, &cell) {
-            installed.record_current(&cell);
-        } else {
-            pending.push(cell);
-        }
-    }
-
+    let pending = installed.pending(catalog.cells);
     if pending.is_empty() {
         routine(
             log,
