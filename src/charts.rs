@@ -15,6 +15,10 @@ pub(crate) const UPDATE_DATA_FILENAME: &str = "chartdldr_pi.dat";
 pub(crate) const EDITIONS_FILENAME: &str = "enc-sync-editions.dat";
 const EDITIONS_HEADER: &str = "# enc-sync: cell, edition, update number of each installed cell";
 const USER_AGENT: &str = "enc-sync/0.1";
+/// The largest catalog or cell zip enc-sync downloads; each is held in
+/// memory. ureq's default is 10 MiB, but NOAA's national catalog is larger
+/// and inland cell zips come close.
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const ENC_ROOT: &str = "ENC_ROOT";
 
 pub(crate) fn cell_key(cell_name: &str) -> String {
@@ -248,6 +252,8 @@ fn fetch_url(url: &str) -> Result<Vec<u8>> {
         .with_context(|| format!("GET {url}"))?;
     response
         .body_mut()
+        .with_config()
+        .limit(MAX_DOWNLOAD_BYTES)
         .read_to_vec()
         .with_context(|| format!("reading response body from {url}"))
 }

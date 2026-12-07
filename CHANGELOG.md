@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `_` and `-`, which could otherwise add lines to `chartdldr_pi.dat` or point
   outside the chart folder. Two-digit IENC years are rejected instead of read
   as the year 26.
+- Catalogs and cell zips over 10 MiB download again. The HTTP client refused
+  larger responses by default, and NOAA's national catalog (`all_enc = true`)
+  is now over 10 MiB, so that folder never synced. The limit is now 256 MiB.
 - When some cells in a folder fail to download, the cells that did download
   are now loaded into OpenCPN. Before, the failure dropped them from the count,
   so OpenCPN was not told to reload unless another folder changed.

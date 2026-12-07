@@ -280,6 +280,45 @@ fn an_unreadable_catalog_cell_is_reported_and_the_rest_synced() {
     );
 }
 
+/// `len` bytes that do not compress, so a zip of them is about as large.
+fn incompressible(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+#[test]
+fn catalogs_and_cell_zips_over_10_mib_are_downloaded() {
+    // NOAA's national catalog is over 10 MiB, the HTTP client's default
+    // limit for a response, and inland cell zips come close to it.
+    const SIZE: usize = 11 * 1024 * 1024;
+    let chart = incompressible(SIZE);
+    let server = MockHttpServer::start(
+        build_cell_zip("US5CA01M", &chart),
+        build_cell_zip("US5FL01M", b"unused"),
+    );
+    let (chart_home, config) = ca_sync(&server);
+    let ca = chart_home.path().join("ENC/US_CA");
+    let catalog = noaa_catalog_xml(&server.base_url, "2026-12-07T05:46:04Z", 1, 0);
+    server.set_catalog(format!("{catalog}<!-- {} -->\n", "x".repeat(SIZE)));
+
+    run(&config).expect("sync");
+    assert!(
+        std::fs::metadata(ca.join("CA_ENCProdCat.xml"))
+            .unwrap()
+            .len()
+            > SIZE as u64
+    );
+    assert_eq!(downloads(&server), 1);
+    assert!(std::fs::read(ca.join("US5CA01M/US5CA01M.000")).unwrap() == chart);
+}
+
 #[cfg(not(windows))]
 #[test]
 fn sync_uses_tilde_chart_dir_from_home_config() {
