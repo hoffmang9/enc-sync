@@ -106,7 +106,10 @@ fn request_update(opencpn: &Path) -> RemoteUpdate {
         Ok(child) => child,
         Err(error) => return RemoteUpdate::Failed(format!("cannot run OpenCPN: {error}")),
     };
-    match wait_with_timeout(child, REMOTE_TIMEOUT) {
+    // Bind before matching: a temporary in the tail expression trips the
+    // tail_expr_drop_order lint (Rust 2024 drop-order change) in CI.
+    let waited = wait_with_timeout(child, REMOTE_TIMEOUT);
+    match waited {
         Ok((code, stderr)) => classify_remote_update(code, &stderr),
         Err(error) => RemoteUpdate::Failed(format!("{error:#}")),
     }
