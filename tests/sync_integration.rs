@@ -50,6 +50,15 @@ fn sync_downloads_state_folder_and_skips_when_up_to_date() {
     assert!(dat.contains(&format!("us5ca01m {CA_TIMESTAMP}")));
     assert!(chart_base.join("ENC/US_CA/CA_ENCProdCat.xml").is_file());
 
+    // No downloaded zips or temporary files are left in the chart folder,
+    // which may be synced by iCloud Drive or similar.
+    let leftovers: Vec<_> = std::fs::read_dir(chart_base.join("ENC/US_CA"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".zip") || name.starts_with('.'))
+        .collect();
+    assert!(leftovers.is_empty(), "unexpected files: {leftovers:?}");
+
     assert_eq!(
         server
             .zip_downloads

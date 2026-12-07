@@ -20,8 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `restart_opencpn` is now the fallback when the running OpenCPN cannot update
   in place, or the only method when `update_running_opencpn = false`.
-- Cell files are extracted to a temporary file and renamed into place, so a
-  running OpenCPN never reads a partly written cell.
+- Cell files, catalogs and `chartdldr_pi.dat` are written to a temporary file
+  in the system temp directory and renamed into place, so a running OpenCPN
+  never reads a partly written file. Cell zips are extracted from memory.
+  enc-sync no longer writes zips or temporary files into `chart_dir`, which
+  iCloud Drive and similar services turn into numbered conflict copies.
 
 ## [1.0.0-rc2] - 2026-06-01
 

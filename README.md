@@ -218,10 +218,14 @@ OpenCPN is not running, enc-sync starts it if `restart_opencpn` is set;
 otherwise the charts load on the next start. Set `opencpn_path` to use an
 OpenCPN executable that is not on `PATH` or in `/Applications`.
 
-Keep `chart_dir` out of folders synced by iCloud Drive, Dropbox and similar
-(on macOS, `~/Documents` and `~/Desktop` are often in iCloud). Sync services
-create numbered conflict copies of files that are rewritten often, and can
-evict chart files to the cloud, leaving them unavailable offline.
+`chart_dir` can live in a folder synced by iCloud Drive or similar (on macOS,
+`~/Documents` often is). enc-sync stages every download in the system temp
+directory and only renames finished files into `chart_dir`, so it leaves no
+zips or temporary files there for the sync service to turn into numbered
+conflict copies (`US5CA1KE 2.zip`). Avoid also running OpenCPN's Chart
+Downloader on the same folder: it writes temporary downloads and keeps cell
+zips inside `chart_dir`. With iCloud, consider marking the chart folder
+*Keep Downloaded* in Finder so charts are never offloaded while offline.
 
 ## Development
 

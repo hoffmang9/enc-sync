@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{copy, Write};
+use std::io::{self, copy, Cursor, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use tempfile::NamedTempFile;
 use zip::read::ZipArchive;
 
 use crate::catalog::Cell;
@@ -44,20 +45,71 @@ pub(crate) fn save_update_data(chart_dir: &Path, data: &BTreeMap<String, i64>) -
     })
 }
 
+/// Replace `path` atomically and durably (flushed to disk before the rename).
 pub(crate) fn write_atomically(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
+    replace_file(path, true, write)
+}
+
+/// Write `path` through a temporary file and a rename, so readers such as a
+/// running OpenCPN never see a partly written file.
+///
+/// The temporary file lives in the system temp directory: `chart_dir` may be
+/// synced by iCloud Drive or similar, which turns short-lived files there into
+/// numbered conflict copies. If the rename from the temp directory fails (for
+/// example, it is on another filesystem), the data is copied to a temporary
+/// file next to `path` and renamed from there.
+fn replace_file(
+    path: &Path,
+    sync: bool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let mut staged = temp_file_in(&std::env::temp_dir())
+        .context("creating temporary file in the system temp directory")?;
+    write(staged.as_file_mut())?;
+    if sync {
+        staged
+            .as_file_mut()
+            .sync_all()
+            .with_context(|| format!("flushing temporary file for {}", path.display()))?;
+    }
+    match staged.persist(path) {
+        Ok(_) => Ok(()),
+        Err(error) => copy_into_place(error.file, path, sync),
+    }
+}
+
+/// Fallback for [`replace_file`]: copy `staged` next to `path`, then rename.
+fn copy_into_place(staged: NamedTempFile, path: &Path, sync: bool) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+    let mut sibling = temp_file_in(parent)
         .with_context(|| format!("creating temporary file near {}", path.display()))?;
-    write(tmp.as_file_mut())?;
-    tmp.as_file_mut()
-        .sync_all()
-        .with_context(|| format!("flushing temporary file for {}", path.display()))?;
-    tmp.persist(path)
+    copy(&mut staged.reopen()?, sibling.as_file_mut())?;
+    if sync {
+        sibling
+            .as_file_mut()
+            .sync_all()
+            .with_context(|| format!("flushing temporary file for {}", path.display()))?;
+    }
+    sibling
+        .persist(path)
         .with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+/// A temporary file in `dir`, readable like a normally created file
+/// (0644 before umask) rather than tempfile's default 0600.
+fn temp_file_in(dir: &Path) -> io::Result<NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".enc-sync-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o644));
+    }
+    builder.tempfile_in(dir)
 }
 
 pub(crate) fn local_cell_mtime(chart_dir: &Path, cell_name: &str) -> Option<i64> {
@@ -153,14 +205,13 @@ pub(crate) fn download_catalog(
     Ok(catalog_path)
 }
 
-fn extract_enc_zip(zip_path: &Path, target_dir: &Path) -> Result<()> {
+fn extract_enc_zip(zip: impl Read + Seek, target_dir: &Path) -> Result<()> {
     fs::create_dir_all(target_dir)?;
     let target_dir = target_dir
         .canonicalize()
         .unwrap_or_else(|_| target_dir.to_path_buf());
 
-    let file = File::open(zip_path)?;
-    let mut archive = ZipArchive::new(file)?;
+    let mut archive = ZipArchive::new(zip)?;
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -185,15 +236,13 @@ fn extract_enc_zip(zip_path: &Path, target_dir: &Path) -> Result<()> {
             fs::create_dir_all(&dest)?;
             continue;
         }
-        let parent = dest.parent().unwrap_or(&target_dir).to_path_buf();
-        fs::create_dir_all(&parent)?;
-        // Write next to the destination, then rename: a running OpenCPN
-        // reading the cell never sees a partly written file.
-        let mut tmp = tempfile::NamedTempFile::new_in(&parent)
-            .with_context(|| format!("creating temporary file near {}", dest.display()))?;
-        copy(&mut entry, tmp.as_file_mut())?;
-        tmp.persist(&dest)
-            .with_context(|| format!("replacing {}", dest.display()))?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        replace_file(&dest, false, |file| {
+            copy(&mut entry, file)?;
+            Ok(())
+        })?;
     }
 
     Ok(())
@@ -219,20 +268,9 @@ fn zip_entry_rel_components(entry_name: &str) -> Result<Vec<Component<'_>>> {
 }
 
 pub(crate) fn download_cell(chart_dir: &Path, cell: &Cell) -> Result<()> {
-    let zip_name = cell
-        .url
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(cell.name.as_str());
-    let zip_path = chart_dir.join(zip_name);
-
+    // Extract from memory: no zip file is written to chart_dir.
     let bytes = fetch_url(&cell.url)?;
-    fs::write(&zip_path, bytes)?;
-
-    let extract_result = extract_enc_zip(&zip_path, chart_dir);
-    let _ = fs::remove_file(&zip_path);
-    extract_result?;
+    extract_enc_zip(Cursor::new(bytes), chart_dir)?;
 
     let cell_dir = chart_dir.join(&cell.name);
     if cell_dir.is_dir() {
@@ -366,11 +404,78 @@ mod tests {
             ],
         );
 
-        extract_enc_zip(&zip_path, &chart_dir).unwrap();
+        extract_enc_zip(File::open(&zip_path).unwrap(), &chart_dir).unwrap();
 
         let chart_file = chart_dir.join("US5CA01M/US5CA01M.000");
         assert!(chart_file.is_file());
         assert_eq!(fs::read(&chart_file).unwrap(), b"chart-data");
+    }
+
+    fn entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn extract_enc_zip_from_memory_leaves_no_transient_files() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("cell.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("ENC_ROOT/US5CA01M/US5CA01M.000", b"chart-data"),
+                ("ENC_ROOT/US5CA01M/US5CA01M.001", b"update-1"),
+            ],
+        );
+        let chart_dir = dir.path().join("charts");
+        let bytes = fs::read(&zip_path).unwrap();
+
+        extract_enc_zip(Cursor::new(bytes), &chart_dir).unwrap();
+
+        assert_eq!(entry_names(&chart_dir), vec!["US5CA01M"]);
+        assert_eq!(
+            entry_names(&chart_dir.join("US5CA01M")),
+            vec!["US5CA01M.000", "US5CA01M.001"]
+        );
+    }
+
+    #[test]
+    fn write_atomically_stages_outside_target_dir() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("catalog.xml");
+        fs::write(&path, b"old").unwrap();
+
+        write_atomically(&path, |file| {
+            // While the content is written, nothing new appears in the
+            // target directory (it may be synced by iCloud Drive).
+            assert_eq!(entry_names(dir.path()), vec!["catalog.xml"]);
+            file.write_all(b"new")?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(entry_names(dir.path()), vec!["catalog.xml"]);
+    }
+
+    #[test]
+    fn copy_into_place_fallback_replaces_file_without_leftovers() {
+        let staging = TempDir::new().unwrap();
+        let target = TempDir::new().unwrap();
+        let path = target.path().join("US5CA01M.000");
+        fs::write(&path, b"old").unwrap();
+        let mut staged = temp_file_in(staging.path()).unwrap();
+        staged.as_file_mut().write_all(b"new").unwrap();
+
+        copy_into_place(staged, &path, true).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(entry_names(target.path()), vec!["US5CA01M.000"]);
+        assert!(entry_names(staging.path()).is_empty());
     }
 
     #[test]
@@ -384,7 +489,7 @@ mod tests {
             ("../escape.txt", b"nope"),
         ] {
             write_zip(&zip_path, &[entry]);
-            let error = extract_enc_zip(&zip_path, &chart_dir).unwrap_err();
+            let error = extract_enc_zip(File::open(&zip_path).unwrap(), &chart_dir).unwrap_err();
             assert!(
                 error.to_string().contains("escapes target dir"),
                 "expected rejection for {}, got: {error:#}",
