@@ -37,7 +37,7 @@ quick-xml = "0.42"
 [dev-dependencies]
 tiny_http = "0.12"
 
-# The profile that 'dist' will build with
+# Release archives are built with this profile (scripts/build-archive.sh).
 [profile.dist]
 inherits = "release"
 lto = "thin"

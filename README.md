@@ -296,31 +296,27 @@ cargo install --path .
 
 ### Pull request preview binaries
 
-PR binaries are **not** on the CI workflow run. After [CI](.github/workflows/ci.yml)
-passes, it dispatches the [Release workflow](.github/workflows/release.yml), which builds
-and uploads one workflow artifact with the four platform archives.
-
-1. Wait for the PR check **`release/enc-sync`** to turn green (Release can still be running
-   after CI is green).
-2. Open **Actions** → **Release** (not CI) → the run for your PR commit.
-3. Under **Artifacts**, download **`enc-sync-<version>-pr.<number>.<sha>`**. GitHub wraps
-   workflow artifact downloads in an extra `.zip`; unzip once to get the four
-   `enc-sync-*.tar.gz` / `.zip` files inside.
-
-Internal cargo-dist artifacts are removed when the run finishes — only the bundle above
-should remain on PR builds. Tag releases publish to GitHub Releases and leave no workflow
-artifacts.
-
-Release builds are not triggered for pull requests from repository forks (GitHub token
-scope).
+Every [CI](.github/workflows/ci.yml) run builds the four release archives in its
+**Build** jobs, with [`scripts/build-archive.sh`](scripts/build-archive.sh). To try a
+pull request's build, open its CI run under **Actions** and download the archive for
+your platform from **Artifacts**. Each artifact is named after the archive it holds,
+`enc-sync-<version>-dev.<commit>-<platform>.tar.gz` (`.zip` on Windows), where
+`<version>` is the one in `Cargo.toml` and `<commit>` is the pull request's commit, for
+example `enc-sync-1.0.0-rc4-dev.0a6d59a-x86_64-unknown-linux-musl.tar.gz`. GitHub
+downloads each artifact wrapped in a `.zip`, so unzip it once to get the archive.
+Artifacts are kept for 14 days.
 
 ### Cutting a release
 
-Bump the version in `Cargo.toml`, commit, merge to `main`, wait for CI to pass, then tag
-that commit and push the tag (`git tag 1.0.0-rc4 && git push origin 1.0.0-rc4`). The tag
-name must match the semver in `Cargo.toml` (no `v` prefix). The
-[Release workflow](.github/workflows/release.yml) verifies CI succeeded on the tagged
-commit, builds all targets, and uploads versioned files to the GitHub Release.
+Bump the version in `Cargo.toml`, move the CHANGELOG's Unreleased entries under
+`## [<version>] - <date>`, and merge to `main`. Then tag that commit and push the tag
+(`git tag 1.0.0-rc4 && git push origin 1.0.0-rc4`). The tag must match the version in
+`Cargo.toml` (no `v` prefix), and the build jobs fail at once if it does not. The
+tagged commit must be on `main`. CI runs on the tag, and if lint, tests and every build
+pass, its **Release** job publishes a GitHub Release with the four archives, using
+[`scripts/publish-release.sh`](scripts/publish-release.sh). The release is titled
+`<version> - <date>` from the CHANGELOG heading, and its notes are that section.
+Versions with a suffix such as `-rc4` are published as pre-releases.
 
 ## License
 

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Release archives are built and published by one plain GitHub Actions
+  workflow instead of cargo-dist. Archive names and contents are unchanged.
+  Pull request builds are now artifacts of the CI run, one per platform, each
+  named after its archive, `enc-sync-<version>-dev.<commit>-<platform>.tar.gz`
+  (`.zip` on Windows), and kept for 14 days. A release is published only from
+  a tag on `main` that matches the version in `Cargo.toml`.
+
 ### Fixed
 
 - The README's install commands now use the folder the archives actually
@@ -15,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xattr` steps failed as written. The README also now says the Windows `.zip`
   has no top-level folder, and that each archive includes `CHANGELOG.md` and
   `LICENSE`.
+- Release pages no longer list download links for files that do not exist.
+  The notes are now just the version's CHANGELOG section.
 
 ## [1.0.0-rc4] - 2026-12-07
 
