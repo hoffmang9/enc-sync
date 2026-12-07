@@ -1,31 +1,27 @@
+//! What is installed in a chart folder: `chartdldr_pi.dat` (shared with
+//! OpenCPN's Chart Downloader), `enc-sync-editions.dat`, and the cell folders,
+//! and from that, which catalog cells need downloading.
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{copy, Cursor, Read, Seek, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
 
-use anyhow::{bail, Context, Result};
-use zip::read::ZipArchive;
+use anyhow::Result;
 
 use crate::atomic_file::Stager;
 use crate::catalog::{parse_catalog, Cell, Edition};
-use crate::logging::{routine, LogOptions};
 
-pub(crate) const UPDATE_DATA_FILENAME: &str = "chartdldr_pi.dat";
+const UPDATE_DATA_FILENAME: &str = "chartdldr_pi.dat";
 /// Per chart folder, the edition and update of each cell enc-sync installed.
-pub(crate) const EDITIONS_FILENAME: &str = "enc-sync-editions.dat";
+const EDITIONS_FILENAME: &str = "enc-sync-editions.dat";
 const EDITIONS_HEADER: &str = "# enc-sync: cell, edition, update number of each installed cell";
-const USER_AGENT: &str = "enc-sync/0.1";
-/// The largest catalog or cell zip enc-sync downloads; each is held in
-/// memory. ureq's default is 10 MiB, but NOAA's national catalog is larger
-/// and inland cell zips come close.
-const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
-const ENC_ROOT: &str = "ENC_ROOT";
 
-pub(crate) fn cell_key(cell_name: &str) -> String {
+fn cell_key(cell_name: &str) -> String {
     cell_name.to_ascii_lowercase()
 }
 
-pub(crate) fn load_update_data(chart_dir: &Path) -> Result<BTreeMap<String, i64>> {
+fn load_update_data(chart_dir: &Path) -> Result<BTreeMap<String, i64>> {
     let path = chart_dir.join(UPDATE_DATA_FILENAME);
     let mut data = BTreeMap::new();
     if !path.is_file() {
@@ -42,11 +38,7 @@ pub(crate) fn load_update_data(chart_dir: &Path) -> Result<BTreeMap<String, i64>
     Ok(data)
 }
 
-pub(crate) fn save_update_data(
-    chart_dir: &Path,
-    data: &BTreeMap<String, i64>,
-    stager: &Stager,
-) -> Result<()> {
+fn save_update_data(chart_dir: &Path, data: &BTreeMap<String, i64>, stager: &Stager) -> Result<()> {
     let path = chart_dir.join(UPDATE_DATA_FILENAME);
     stager.write(&path, |file| {
         for (key, value) in data {
@@ -57,7 +49,7 @@ pub(crate) fn save_update_data(
 }
 
 /// Whether `chart_dir` has a folder for `cell_name`, in any letter case.
-pub(crate) fn cell_dir_exists(chart_dir: &Path, cell_name: &str) -> bool {
+fn cell_dir_exists(chart_dir: &Path, cell_name: &str) -> bool {
     if chart_dir.join(cell_name).is_dir() {
         return true;
     }
@@ -210,7 +202,7 @@ fn read_previous_catalog(path: &Path) -> Vec<Cell> {
 }
 
 /// The recorded editions, or `None` if `enc-sync-editions.dat` does not exist.
-pub(crate) fn load_editions(chart_dir: &Path) -> Result<Option<BTreeMap<String, Edition>>> {
+fn load_editions(chart_dir: &Path) -> Result<Option<BTreeMap<String, Edition>>> {
     let path = chart_dir.join(EDITIONS_FILENAME);
     if !path.is_file() {
         return Ok(None);
@@ -230,7 +222,7 @@ pub(crate) fn load_editions(chart_dir: &Path) -> Result<Option<BTreeMap<String, 
     Ok(Some(editions))
 }
 
-pub(crate) fn save_editions(
+fn save_editions(
     chart_dir: &Path,
     editions: &BTreeMap<String, Edition>,
     stager: &Stager,
@@ -245,111 +237,9 @@ pub(crate) fn save_editions(
     })
 }
 
-fn fetch_url(url: &str) -> Result<Vec<u8>> {
-    let mut response = ureq::get(url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .with_context(|| format!("GET {url}"))?;
-    response
-        .body_mut()
-        .with_config()
-        .limit(MAX_DOWNLOAD_BYTES)
-        .read_to_vec()
-        .with_context(|| format!("reading response body from {url}"))
-}
-
-pub(crate) fn download_catalog(
-    catalog_url: &str,
-    chart_dir: &Path,
-    catalog_filename: &str,
-    log: LogOptions,
-    stager: &Stager,
-) -> Result<PathBuf> {
-    let catalog_path = chart_dir.join(catalog_filename);
-
-    routine(log, &format!("Downloading catalog {catalog_url}"));
-    let catalog_url = catalog_url.to_string();
-    stager.write(&catalog_path, |file| {
-        file.write_all(&fetch_url(&catalog_url)?)?;
-        Ok(())
-    })?;
-    routine(log, &format!("Catalog saved to {}", catalog_path.display()));
-    Ok(catalog_path)
-}
-
-fn extract_enc_zip(zip: impl Read + Seek, target_dir: &Path, stager: &Stager) -> Result<()> {
-    fs::create_dir_all(target_dir)?;
-    let target_dir = target_dir
-        .canonicalize()
-        .unwrap_or_else(|_| target_dir.to_path_buf());
-
-    let mut archive = ZipArchive::new(zip)?;
-
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
-        let entry_name = entry.name()?;
-        let rel_components = zip_entry_rel_components(&entry_name)?;
-        if rel_components.is_empty() {
-            continue;
-        }
-
-        let mut dest = target_dir.clone();
-        for component in &rel_components {
-            match component {
-                Component::Normal(part) => dest.push(part),
-                Component::CurDir => {}
-                _ => bail!("zip entry escapes target dir: {}", entry_name),
-            }
-        }
-        if !dest.starts_with(&target_dir) {
-            bail!("zip entry escapes target dir: {}", entry_name);
-        }
-
-        if entry.is_dir() || entry_name.ends_with('/') {
-            fs::create_dir_all(&dest)?;
-            continue;
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        stager.write(&dest, |file| {
-            copy(&mut entry, file)?;
-            Ok(())
-        })?;
-    }
-
-    Ok(())
-}
-
-fn zip_entry_rel_components(entry_name: &str) -> Result<Vec<Component<'_>>> {
-    let components: Vec<_> = Path::new(entry_name).components().collect();
-    for component in &components {
-        match component {
-            Component::Normal(_) | Component::CurDir => {}
-            _ => bail!("zip entry escapes target dir: {entry_name}"),
-        }
-    }
-    let rel = if matches!(
-        components.first(),
-        Some(Component::Normal(name)) if name.to_str() == Some(ENC_ROOT)
-    ) {
-        components[1..].to_vec()
-    } else {
-        components
-    };
-    Ok(rel)
-}
-
-pub(crate) fn download_cell(chart_dir: &Path, cell: &Cell, stager: &Stager) -> Result<()> {
-    // Extract from memory: no zip file is written to chart_dir.
-    let bytes = fetch_url(&cell.url)?;
-    extract_enc_zip(Cursor::new(bytes), chart_dir, stager)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
     use tempfile::TempDir;
 
     fn stager(target: &Path) -> Stager {
@@ -704,262 +594,5 @@ mod tests {
         assert!(cell_dir_exists(chart_dir, "US5OR02M"));
         assert!(cell_dir_exists(chart_dir, "us5or02m"));
         assert!(!cell_dir_exists(&chart_dir.join("missing"), "US5OR02M"));
-    }
-
-    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
-        use zip::write::SimpleFileOptions;
-        use zip::ZipWriter;
-
-        let file = File::create(path).unwrap();
-        let mut zip = ZipWriter::new(file);
-        let options = SimpleFileOptions::default();
-        for (name, contents) in entries {
-            zip.start_file(*name, options).unwrap();
-            zip.write_all(contents).unwrap();
-        }
-        zip.finish().unwrap();
-    }
-
-    #[test]
-    fn extract_enc_zip_strips_enc_root_prefix() {
-        let dir = TempDir::new().unwrap();
-        let zip_path = dir.path().join("cell.zip");
-        let chart_dir = dir.path().join("charts");
-        write_zip(
-            &zip_path,
-            &[
-                ("ENC_ROOT/US5CA01M/US5CA01M.000", b"chart-data"),
-                ("ENC_ROOT/US5CA01M/INFO/", &[]),
-            ],
-        );
-
-        extract_enc_zip(
-            File::open(&zip_path).unwrap(),
-            &chart_dir,
-            &stager(dir.path()),
-        )
-        .unwrap();
-
-        let chart_file = chart_dir.join("US5CA01M/US5CA01M.000");
-        assert!(chart_file.is_file());
-        assert_eq!(fs::read(&chart_file).unwrap(), b"chart-data");
-    }
-
-    fn entry_names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[test]
-    fn extract_enc_zip_from_memory_leaves_no_transient_files() {
-        let dir = TempDir::new().unwrap();
-        let zip_path = dir.path().join("cell.zip");
-        write_zip(
-            &zip_path,
-            &[
-                ("ENC_ROOT/US5CA01M/US5CA01M.000", b"chart-data"),
-                ("ENC_ROOT/US5CA01M/US5CA01M.001", b"update-1"),
-            ],
-        );
-        let chart_dir = dir.path().join("charts");
-        let bytes = fs::read(&zip_path).unwrap();
-
-        extract_enc_zip(Cursor::new(bytes), &chart_dir, &stager(dir.path())).unwrap();
-
-        assert_eq!(entry_names(&chart_dir), vec!["US5CA01M"]);
-        assert_eq!(
-            entry_names(&chart_dir.join("US5CA01M")),
-            vec!["US5CA01M.000", "US5CA01M.001"]
-        );
-    }
-
-    #[test]
-    fn extract_enc_zip_writes_symlink_entry_as_regular_file() {
-        use zip::write::SimpleFileOptions;
-        use zip::ZipWriter;
-
-        let dir = TempDir::new().unwrap();
-        let zip_path = dir.path().join("symlink.zip");
-        let chart_dir = dir.path().join("charts");
-
-        {
-            let file = File::create(&zip_path).unwrap();
-            let mut zip = ZipWriter::new(file);
-            zip.add_symlink(
-                "ENC_ROOT/US5CA01M/link",
-                "../../outside",
-                SimpleFileOptions::default(),
-            )
-            .unwrap();
-            zip.finish().unwrap();
-        }
-
-        extract_enc_zip(
-            File::open(&zip_path).unwrap(),
-            &chart_dir,
-            &stager(dir.path()),
-        )
-        .unwrap();
-
-        let link_path = chart_dir.join("US5CA01M/link");
-        let metadata = fs::symlink_metadata(&link_path).unwrap();
-        assert!(metadata.file_type().is_file());
-        assert!(!metadata.file_type().is_symlink());
-        assert_eq!(fs::read(&link_path).unwrap(), b"../../outside");
-    }
-
-    #[test]
-    fn extract_enc_zip_uses_central_directory_name_not_local_name() {
-        let dir = TempDir::new().unwrap();
-        let zip_path = dir.path().join("cloaked.zip");
-        let chart_dir = dir.path().join("a/b/c/charts");
-        let safe_name = "ENC_ROOT/US5CA01M/abcd.txt";
-        let local_name = "../../../../outside/ab.txt";
-        assert_eq!(safe_name.len(), local_name.len());
-
-        write_zip(&zip_path, &[(safe_name, b"safe-content")]);
-
-        let mut bytes = fs::read(&zip_path).unwrap();
-        let local_start = find_signature(&bytes, [0x50, 0x4b, 0x03, 0x04]);
-        let name_len = u16::from_le_bytes(
-            bytes[local_start + 26..local_start + 28]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        assert_eq!(name_len, safe_name.len());
-        assert_eq!(
-            &bytes[local_start + 30..local_start + 30 + name_len],
-            safe_name.as_bytes()
-        );
-        bytes[local_start + 30..local_start + 30 + name_len].copy_from_slice(local_name.as_bytes());
-
-        extract_enc_zip(Cursor::new(bytes), &chart_dir, &stager(dir.path())).unwrap();
-
-        let safe_path = chart_dir.join("US5CA01M/abcd.txt");
-        assert!(safe_path.is_file());
-        assert_eq!(fs::read(&safe_path).unwrap(), b"safe-content");
-        assert!(!dir.path().join("outside").exists());
-    }
-
-    #[test]
-    fn extract_enc_zip_rejects_oversize_entry_and_leaves_no_file() {
-        use zip::write::SimpleFileOptions;
-        use zip::ZipWriter;
-
-        let dir = TempDir::new().unwrap();
-        let zip_path = dir.path().join("oversize.zip");
-        let chart_dir = dir.path().join("charts");
-        let staging = dir.path().join("staging");
-        fs::create_dir_all(&chart_dir).unwrap();
-        fs::create_dir_all(&staging).unwrap();
-        let stager = Stager::in_dir(staging.clone());
-        assert_eq!(stager.dir(), staging);
-
-        let real = b"this is more data than the header declares";
-        {
-            let file = File::create(&zip_path).unwrap();
-            let mut zip = ZipWriter::new(file);
-            let options =
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-            zip.start_file("ENC_ROOT/US5CA01M/oversize.txt", options)
-                .unwrap();
-            zip.write_all(real).unwrap();
-            zip.finish().unwrap();
-        }
-
-        let mut bytes = fs::read(&zip_path).unwrap();
-        let local_start = find_signature(&bytes, [0x50, 0x4b, 0x03, 0x04]);
-        let central_start = find_signature(&bytes, [0x50, 0x4b, 0x01, 0x02]);
-        let real_len = u32::try_from(real.len()).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(
-                bytes[local_start + 22..local_start + 26]
-                    .try_into()
-                    .unwrap()
-            ),
-            real_len
-        );
-        assert_eq!(
-            u32::from_le_bytes(
-                bytes[central_start + 24..central_start + 28]
-                    .try_into()
-                    .unwrap()
-            ),
-            real_len
-        );
-        let declared = real_len - 4;
-        bytes[local_start + 22..local_start + 26].copy_from_slice(&declared.to_le_bytes());
-        bytes[central_start + 24..central_start + 28].copy_from_slice(&declared.to_le_bytes());
-
-        extract_enc_zip(Cursor::new(bytes), &chart_dir, &stager).unwrap_err();
-
-        assert!(!chart_dir.join("US5CA01M/oversize.txt").exists());
-        assert_eq!(entry_names(&chart_dir), vec!["US5CA01M"]);
-        assert!(entry_names(&chart_dir.join("US5CA01M")).is_empty());
-        assert!(entry_names(&staging).is_empty());
-    }
-
-    fn find_signature(bytes: &[u8], signature: [u8; 4]) -> usize {
-        bytes
-            .windows(signature.len())
-            .position(|window| window == signature)
-            .unwrap()
-    }
-
-    #[test]
-    fn extract_enc_zip_rejects_path_traversal() {
-        let dir = TempDir::new().unwrap();
-        let zip_path = dir.path().join("bad.zip");
-        let chart_dir = dir.path().join("charts");
-
-        for entry in [
-            ("ENC_ROOT/../../outside.txt", b"nope" as &[u8]),
-            ("../escape.txt", b"nope"),
-            ("/absolute/escape.txt", b"nope"),
-        ] {
-            write_zip(&zip_path, &[entry]);
-            let error = extract_enc_zip(
-                File::open(&zip_path).unwrap(),
-                &chart_dir,
-                &stager(dir.path()),
-            )
-            .unwrap_err();
-            assert!(
-                error.to_string().contains("escapes target dir"),
-                "expected rejection for {}, got: {error:#}",
-                entry.0
-            );
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn extract_enc_zip_rejects_windows_paths_that_escape() {
-        let dir = TempDir::new().unwrap();
-        let zip_path = dir.path().join("bad-windows.zip");
-        let chart_dir = dir.path().join("charts");
-
-        for entry in [
-            ("..\\escape.txt", b"nope" as &[u8]),
-            ("C:\\escape.txt", b"nope"),
-            ("C:escape.txt", b"nope"),
-        ] {
-            write_zip(&zip_path, &[entry]);
-            let error = extract_enc_zip(
-                File::open(&zip_path).unwrap(),
-                &chart_dir,
-                &stager(dir.path()),
-            )
-            .unwrap_err();
-            assert!(
-                error.to_string().contains("escapes target dir"),
-                "expected rejection for {}, got: {error:#}",
-                entry.0
-            );
-        }
     }
 }
