@@ -106,13 +106,20 @@ fn parse_catalog_timestamp(raw: &str) -> Result<i64> {
     bail!("parsing catalog timestamp '{raw}'")
 }
 
+/// IENC `date_posted` and `time_posted`. USACE catalogs write dates as
+/// `MM/DD/YYYY` and times as `HH:MM` (older ones `YYYY-MM-DD`, `HH:MM:SS`);
+/// the time may be empty.
 fn parse_ienc_timestamp(date: &str, time: &str) -> Result<i64> {
-    let date = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d")
+    let date = ["%m/%d/%Y", "%Y-%m-%d"]
+        .iter()
+        .find_map(|format| NaiveDate::parse_from_str(date.trim(), format).ok())
         .with_context(|| format!("parsing IENC date '{date}'"))?;
     let time = if time.trim().is_empty() {
         NaiveTime::from_hms_opt(0, 0, 0).unwrap()
     } else {
-        NaiveTime::parse_from_str(time.trim(), "%H:%M:%S")
+        ["%H:%M:%S", "%H:%M"]
+            .iter()
+            .find_map(|format| NaiveTime::parse_from_str(time.trim(), format).ok())
             .with_context(|| format!("parsing IENC time '{time}'"))?
     };
     Ok(NaiveDateTime::new(date, time).and_utc().timestamp())
@@ -354,6 +361,81 @@ mod tests {
             error.to_string().contains("invalid timestamp"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[test]
+    fn parse_ienc_timestamp_accepts_current_and_older_formats() {
+        let expected = NaiveDate::from_ymd_opt(2026, 6, 30)
+            .unwrap()
+            .and_hms_opt(9, 40, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        assert_eq!(
+            parse_ienc_timestamp("06/30/2026", "09:40").unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_ienc_timestamp("2026-06-30", "09:40:00").unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_ienc_timestamp("06/30/2026", " ").unwrap(),
+            expected - (9 * 3600 + 40 * 60)
+        );
+        assert!(parse_ienc_timestamp("30/06/2026", "").is_err());
+        assert!(parse_ienc_timestamp("06/30/2026", "9.40").is_err());
+    }
+
+    #[test]
+    fn parse_catalog_reads_current_ienc_catalog() {
+        // As USACE publishes it (IENCU37ProductsCatalog.xml, December 2026).
+        let dir = TempDir::new().unwrap();
+        let catalog_path = dir.path().join("IENCU37ProductsCatalog.xml");
+        fs::write(
+            &catalog_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<IENCU37ProductCatalog>
+<Header>
+<title>IENC U37 Product Catalog</title>
+<date_created>12/01/2026</date_created>
+<time_created>21:18:25</time_created>
+</Header>
+<Cell>
+<name>U37AG001</name>
+<location>
+<from>Pittsburgh, PA</from>
+<to>Allegheny Lock No. 8</to>
+</location>
+<edition>22.16</edition>
+<shp_file>
+<location>https://ienccloud.us/ienc/products/files/u37/ienc_shp/U37AG001_shape.zip</location>
+<date_posted>07/01/2026</date_posted>
+<time_posted></time_posted>
+</shp_file>
+<s57_file>
+<location>https://ienccloud.us/ienc/products/files/u37/ienc_s57/U37AG001.zip</location>
+<date_posted>06/30/2026</date_posted>
+<time_posted>09:40</time_posted>
+<file_size>7.7 MB</file_size>
+</s57_file>
+</Cell>
+</IENCU37ProductCatalog>
+"#,
+        )
+        .unwrap();
+
+        let cells = parse_catalog(&catalog_path).unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(
+            cells[0].url,
+            "https://ienccloud.us/ienc/products/files/u37/ienc_s57/U37AG001.zip"
+        );
+        assert_eq!(
+            cells[0].timestamp,
+            parse_ienc_timestamp("2026-06-30", "09:40:00").unwrap()
+        );
+        assert_eq!(cells[0].edition, None);
     }
 
     #[test]

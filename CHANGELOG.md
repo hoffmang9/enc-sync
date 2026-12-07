@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in time, it is left running and the run reports an error. When starting an
   OpenCPN that is not running, enc-sync does not start a second one if it has
   meanwhile appeared.
+- US Army Corps inland (IENC) catalogs parse again. They now give dates as
+  `MM/DD/YYYY` and times as `HH:MM`, which failed the whole catalog.
 
 ## [1.0.0-rc3] - 2026-12-06
 
