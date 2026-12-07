@@ -25,13 +25,13 @@ archive for your platform from the
 [Releases](https://github.com/hoffmang9/enc-sync/releases) page.
 
 Archives are named `enc-sync-<version>-<platform>.tar.gz` (or `.zip` on Windows). The
-current release line is **1.0.0-rc4** (fourth release candidate toward 1.0.0). After
+current release line is **1.0.0-rc5** (fifth release candidate toward 1.0.0). After
 extracting a `.tar.gz`, the binary is one directory deep, in a folder named for the
 platform without the version (for example
 `enc-sync-x86_64-unknown-linux-musl/enc-sync`). Each archive also includes this
 `README.md` for install and usage notes, `CHANGELOG.md` and `LICENSE`.
 
-Replace `<version>` below with the release you downloaded (for example `1.0.0-rc4`). It
+Replace `<version>` below with the release you downloaded (for example `1.0.0-rc5`). It
 appears only in the archive name.
 
 ### Linux (x86_64 and Raspberry Pi aarch64)
@@ -310,7 +310,7 @@ Artifacts are kept for 14 days.
 
 Bump the version in `Cargo.toml`, move the CHANGELOG's Unreleased entries under
 `## [<version>] - <date>`, and merge to `main`. Then tag that commit and push the tag
-(`git tag 1.0.0-rc4 && git push origin 1.0.0-rc4`). The tag must match the version in
+(`git tag 1.0.0-rc5 && git push origin 1.0.0-rc5`). The tag must match the version in
 `Cargo.toml` (no `v` prefix), and the build jobs fail at once if it does not. The
 tagged commit must be on `main`. CI runs on the tag, and if lint, tests and every build
 pass, its **Release** job publishes a GitHub Release with the four archives, using

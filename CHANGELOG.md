@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc5] - 2026-12-07
+
 ### Changed
 
 - Release archives are built and published by one plain GitHub Actions
