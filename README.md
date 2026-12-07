@@ -299,16 +299,20 @@ cargo install --path .
 Every [CI](.github/workflows/ci.yml) run builds the four release archives in its
 **Build** jobs, with [`scripts/build-archive.sh`](scripts/build-archive.sh). To try a
 pull request's build, open its CI run under **Actions** and download the archive for
-your platform from **Artifacts**. It is named
-`enc-sync-<version>-dev.<commit>-<platform>`; GitHub wraps each artifact in a `.zip`, so
-unzip it once to get the archive.
+your platform from **Artifacts**. Each artifact is named after the archive it holds,
+`enc-sync-<version>-dev.<commit>-<platform>.tar.gz` (`.zip` on Windows), where
+`<version>` is the one in `Cargo.toml` and `<commit>` is the pull request's commit, for
+example `enc-sync-1.0.0-rc4-dev.0a6d59a-x86_64-unknown-linux-musl.tar.gz`. GitHub
+downloads each artifact wrapped in a `.zip`, so unzip it once to get the archive.
+Artifacts are kept for 14 days.
 
 ### Cutting a release
 
 Bump the version in `Cargo.toml`, move the CHANGELOG's Unreleased entries under
 `## [<version>] - <date>`, and merge to `main`. Then tag that commit and push the tag
 (`git tag 1.0.0-rc4 && git push origin 1.0.0-rc4`). The tag must match the version in
-`Cargo.toml` (no `v` prefix). CI runs on the tag, and if lint, tests and every build
+`Cargo.toml` (no `v` prefix), and the build jobs fail at once if it does not. The
+tagged commit must be on `main`. CI runs on the tag, and if lint, tests and every build
 pass, its **Release** job publishes a GitHub Release with the four archives, using
 [`scripts/publish-release.sh`](scripts/publish-release.sh). The release is titled
 `<version> - <date>` from the CHANGELOG heading, and its notes are that section.

@@ -8,17 +8,21 @@
 #
 # The archive is enc-sync-<version>-<target>.tar.gz, holding a folder
 # enc-sync-<target>/ with the binary, README.md, CHANGELOG.md and LICENSE. On
-# Windows it is a .zip with those files at its root. <version> is the tag on
-# tag builds, otherwise Cargo.toml's version and -dev.<commit>.
+# Windows it is a .zip with those files at its root. <version> is Cargo.toml's
+# version; on a tag build the tag must equal it, and other builds add
+# -dev.<commit>.
 set -euo pipefail
 
 target=${1:?"usage: $0 <target>"}
 
+version=$(awk -F'"' '/^\[package\]/ {p = 1; next} /^\[/ {p = 0} p && /^version *=/ {print $2; exit}' Cargo.toml)
 if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
-  version=$GITHUB_REF_NAME
+  if [[ $GITHUB_REF_NAME != "$version" ]]; then
+    echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+    exit 1
+  fi
 else
   commit=${COMMIT_SHA:-$(git rev-parse HEAD)}
-  version=$(awk -F'"' '/^\[package\]/ {p = 1; next} /^\[/ {p = 0} p && /^version *=/ {print $2; exit}' Cargo.toml)
   version="$version-dev.${commit:0:7}"
 fi
 

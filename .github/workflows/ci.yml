@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@v1
         with:
@@ -33,6 +35,9 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Check shell scripts
+        run: shellcheck scripts/*.sh
 
       - name: Clippy
         env:
@@ -49,6 +54,8 @@ jobs:
         os: [ubuntu-latest, ubuntu-22.04-arm, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@v1
         with:
@@ -80,13 +87,17 @@ jobs:
             os: windows-2022
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
           targets: ${{ matrix.rust-targets || matrix.target }}
 
+      # Tag builds start clean, so a release never uses a cache saved by another run.
       - uses: Swatinem/rust-cache@v2
+        if: github.ref_type != 'tag'
         with:
           key: ${{ matrix.target }}
 
@@ -98,8 +109,9 @@ jobs:
         id: archive
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: ./scripts/build-archive.sh '${{ matrix.target }}'
+        run: ./scripts/build-archive.sh "$TARGET"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -107,6 +119,7 @@ jobs:
           path: ${{ steps.archive.outputs.path }}
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
 
   release:
     name: Release
@@ -118,6 +131,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v8
         with:

@@ -3,18 +3,22 @@
 #
 #   scripts/publish-release.sh <tag> <archive-dir>
 #
-# The tag must equal Cargo.toml's version, and CHANGELOG.md must have a
-# "## [<tag>] - <date>" section. The release is titled "<tag> - <date>" and
-# its notes are that section. A version with a suffix (1.0.0-rc4) is published
-# as a pre-release.
+# build-archive.sh has already checked the tag against Cargo.toml and named
+# the archives after it. The tag's commit must be on main, and CHANGELOG.md
+# must have a "## [<tag>] - <date>" section. The release is titled
+# "<tag> - <date>" and its notes are that section. A version with a suffix
+# (1.0.0-rc4) is published as a pre-release.
 set -euo pipefail
 
 tag=${1:?"usage: $0 <tag> <archive-dir>"}
 dir=${2:?"usage: $0 <tag> <archive-dir>"}
 
-version=$(awk -F'"' '/^\[package\]/ {p = 1; next} /^\[/ {p = 0} p && /^version *=/ {print $2; exit}' Cargo.toml)
-if [[ $tag != "$version" ]]; then
-  echo "tag $tag does not match Cargo.toml version $version" >&2
+repo=${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}
+commit=${GITHUB_SHA:-$(git rev-parse "$tag^{commit}")}
+# "behind" or "identical": the commit is main or an ancestor of it.
+status=$(gh api "repos/$repo/compare/main...$commit" --jq .status)
+if [[ $status != behind && $status != identical ]]; then
+  echo "tag $tag ($commit) is not on main (compared with main: $status)" >&2
   exit 1
 fi
 
