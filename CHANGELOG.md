@@ -52,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GHSA-8hxf-qr8p-62x4; enc-sync never called the affected APIs (no extract,
   no streaming reader, no AES), so users were not exposed through it; and the
   update also drops the bzip2, zstd, lzma and AES dependencies.
+- Update `quick-xml` (catalog XML parser) to 0.42.0 for RUSTSEC-2026-0194
+  and RUSTSEC-2026-0195, and `webpki-roots`, `anyhow` and `rustix` to
+  patched releases.
 
 ## [1.0.0-rc3] - 2026-12-06
 

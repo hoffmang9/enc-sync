@@ -72,59 +72,71 @@ fn is_valid_cell_name(name: &str) -> bool {
 pub fn parse_catalog(catalog_path: &Path) -> Result<Catalog> {
     let xml = fs::read_to_string(catalog_path)?;
     let mut reader = Reader::from_str(&xml);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().allow_dangling_amp = true;
 
     let mut catalog = Catalog::default();
-    let mut buf = Vec::new();
     let mut in_cell = false;
     let mut current: Option<CellBuilder> = None;
+    let mut run = String::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(tag)) => {
-                let tag_name = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
-                if tag_name == "cell" || tag_name == "Cell" {
-                    in_cell = true;
-                    current = Some(CellBuilder::default());
-                } else if in_cell {
-                    if let Some(builder) = current.as_mut() {
-                        builder.start_field(&tag_name);
-                    }
-                }
-            }
+        match reader.read_event() {
             Ok(Event::Text(text)) => {
-                if in_cell {
+                run.push_str(text.as_ref());
+                continue;
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                run.push('&');
+                run.push_str(reference.as_ref());
+                run.push(';');
+                continue;
+            }
+            Ok(event) => {
+                let trimmed = run.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+                if in_cell && !trimmed.is_empty() {
                     if let Some(builder) = current.as_mut() {
-                        builder.push_text(text.unescape()?.into_owned());
+                        builder.push_text(quick_xml::escape::unescape(trimmed)?.into_owned());
                     }
                 }
-            }
-            Ok(Event::End(tag)) => {
-                let tag_name = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
-                match tag_name.as_str() {
-                    "cell" | "Cell" => {
-                        if let Some(builder) = current.take() {
-                            match builder.finish() {
-                                Ok(Some(cell)) => catalog.cells.push(cell),
-                                Ok(None) => {}
-                                Err(invalid) => catalog.invalid.push(invalid),
+                run.clear();
+
+                match event {
+                    Event::Start(tag) => match tag.name().as_ref() {
+                        "cell" | "Cell" => {
+                            in_cell = true;
+                            current = Some(CellBuilder::default());
+                        }
+                        field if in_cell => {
+                            if let Some(builder) = current.as_mut() {
+                                builder.start_field(field);
                             }
                         }
-                        in_cell = false;
-                    }
-                    field if in_cell => {
-                        if let Some(builder) = current.as_mut() {
-                            builder.end_field(field);
+                        _ => {}
+                    },
+                    Event::End(tag) => match tag.name().as_ref() {
+                        "cell" | "Cell" => {
+                            if let Some(builder) = current.take() {
+                                match builder.finish() {
+                                    Ok(Some(cell)) => catalog.cells.push(cell),
+                                    Ok(None) => {}
+                                    Err(invalid) => catalog.invalid.push(invalid),
+                                }
+                            }
+                            in_cell = false;
                         }
-                    }
+                        field if in_cell => {
+                            if let Some(builder) = current.as_mut() {
+                                builder.end_field(field);
+                            }
+                        }
+                        _ => {}
+                    },
+                    Event::Eof => break,
                     _ => {}
                 }
             }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
             Err(error) => return Err(error.into()),
         }
-        buf.clear();
     }
 
     Ok(catalog)
@@ -293,6 +305,29 @@ impl CellBuilder {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn parse_catalog_xml(xml: &str) -> Result<Catalog> {
+        let dir = TempDir::new().unwrap();
+        let catalog_path = dir.path().join("ENCProdCat.xml");
+        fs::write(&catalog_path, xml).unwrap();
+        parse_catalog(&catalog_path)
+    }
+
+    /// The name of the catalog's only cell as parsed, whether usable or
+    /// reported invalid (names with spaces or `&` are refused as cell names,
+    /// but the XML text is still read the same way).
+    fn only_name(catalog: Catalog) -> String {
+        let mut names: Vec<_> = catalog.cells.into_iter().map(|cell| cell.name).collect();
+        names.extend(catalog.invalid.into_iter().map(|invalid| invalid.name));
+        assert_eq!(names.len(), 1, "{names:?}");
+        names.remove(0)
+    }
+
+    fn catalog_with_name(name: &str) -> String {
+        format!(
+            r#"<catalog><cell><name>{name}</name><zipfile_location>https://example.test/x.zip</zipfile_location><zipfile_datetime_iso8601>2024-06-01T00:00:00Z</zipfile_datetime_iso8601></cell></catalog>"#
+        )
+    }
 
     #[test]
     fn parse_catalog_timestamp_accepts_rfc3339_and_z_suffix() {
@@ -585,5 +620,105 @@ mod tests {
         assert_eq!(cells[0].name, "AR010001");
         assert_eq!(cells[0].url, "https://example.test/AR010001.zip");
         assert_eq!(cells[0].edition, None);
+    }
+
+    #[test]
+    fn parse_catalog_trims_raw_run_before_unescaping_char_ref() {
+        assert_eq!(
+            only_name(parse_catalog_xml(&catalog_with_name("US5 &#32;<!--c-->CA")).unwrap()),
+            "US5  CA"
+        );
+    }
+
+    #[test]
+    fn parse_catalog_preserves_non_breaking_space_entity() {
+        assert_eq!(
+            only_name(parse_catalog_xml(&catalog_with_name("US5&#160;<!--c-->CA")).unwrap()),
+            "US5\u{A0}CA"
+        );
+    }
+
+    #[test]
+    fn parse_catalog_keeps_literal_non_breaking_space_at_run_edge() {
+        assert_eq!(
+            only_name(parse_catalog_xml(&catalog_with_name("US5\u{A0}<!--c-->CA")).unwrap()),
+            "US5\u{A0}CA"
+        );
+    }
+
+    #[test]
+    fn parse_catalog_trims_each_raw_run_across_cdata_and_comment() {
+        let catalog =
+            parse_catalog_xml(&catalog_with_name("A &amp; <![CDATA[x]]> B &#32;<!--c-->C"))
+                .unwrap();
+        assert_eq!(only_name(catalog), "A &B  C");
+    }
+
+    #[test]
+    fn parse_catalog_accepts_dangling_amp_outside_cell() {
+        let cells = parse_catalog_xml(
+            r#"<catalog><title>A & B</title><cell><name>US5X</name><zipfile_location>https://example.test/x.zip</zipfile_location><zipfile_datetime_iso8601>2024-06-01T00:00:00Z</zipfile_datetime_iso8601></cell></catalog>"#,
+        )
+        .unwrap()
+        .cells;
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].name, "US5X");
+    }
+
+    #[test]
+    fn parse_catalog_rejects_dangling_amp_inside_cell() {
+        assert!(parse_catalog_xml(&catalog_with_name("A & B")).is_err());
+    }
+
+    #[test]
+    fn parse_catalog_unescapes_numeric_character_refs() {
+        assert_eq!(
+            only_name(parse_catalog_xml(&catalog_with_name("&#65;&#x42;")).unwrap()),
+            "AB"
+        );
+    }
+
+    #[test]
+    fn parse_catalog_rejects_invalid_character_refs() {
+        for name in ["&#0;", "&#xD800;", "&#x110000;"] {
+            assert!(
+                parse_catalog_xml(&catalog_with_name(name)).is_err(),
+                "expected {name} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_catalog_rejects_unknown_entities() {
+        assert!(parse_catalog_xml(&catalog_with_name("&bogus;")).is_err());
+        assert!(parse_catalog_xml(
+            r#"<!DOCTYPE c [<!ENTITY x "y">]><catalog><cell><name>&x;</name><zipfile_location>https://example.test/x.zip</zipfile_location><zipfile_datetime_iso8601>2024-06-01T00:00:00Z</zipfile_datetime_iso8601></cell></catalog>"#,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_catalog_unescapes_entities_once() {
+        assert_eq!(
+            only_name(parse_catalog_xml(&catalog_with_name("&amp;amp;")).unwrap()),
+            "&amp;"
+        );
+    }
+
+    #[test]
+    fn parse_catalog_ignores_cdata_only_name() {
+        let catalog = parse_catalog_xml(&catalog_with_name("<![CDATA[US5CA01M]]>")).unwrap();
+        assert!(catalog.cells.is_empty() && catalog.invalid.is_empty());
+    }
+
+    #[test]
+    fn parse_catalog_uses_s57_location_when_zip_location_missing() {
+        let cells = parse_catalog_xml(
+            r#"<catalog><cell><name>US5X</name><s57_file><location>https://example.test/a?x=1&amp;y=2</location></s57_file><zipfile_datetime_iso8601>2024-06-01T00:00:00Z</zipfile_datetime_iso8601></cell></catalog>"#,
+        )
+        .unwrap()
+        .cells;
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].url, "https://example.test/a?x=1&y=2");
     }
 }

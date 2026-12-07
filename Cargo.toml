@@ -22,7 +22,7 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["std"] }
 log = "0.4"
 env_logger = "0.11"
-quick-xml = "0.37"
+quick-xml = "0.42"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 ureq = { version = "3", features = ["rustls"] }
@@ -32,7 +32,7 @@ dirs = "6"
 tempfile = "3"
 
 [build-dependencies]
-quick-xml = "0.37"
+quick-xml = "0.42"
 
 [dev-dependencies]
 tiny_http = "0.12"

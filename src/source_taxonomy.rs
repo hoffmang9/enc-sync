@@ -64,7 +64,6 @@ pub fn recognized_enc_folder(folder: &str) -> bool {
 /// Parse recognized chart sources from OpenCPN's embedded `chart_sources.xml` format.
 pub fn parse_opencpn_chart_sources(xml: &str) -> Result<Vec<OpenCPNChartSourceRecord>, String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut sources = Vec::new();
     let mut buf = Vec::new();
@@ -77,24 +76,29 @@ pub fn parse_opencpn_chart_sources(xml: &str) -> Result<Vec<OpenCPNChartSourceRe
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(tag)) => {
-                let field = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
-                if field == "catalog" {
+            Ok(Event::Start(tag)) => match tag.name().as_ref() {
+                "catalog" => {
                     in_catalog = true;
                     current_name = None;
                     current_location = None;
                     current_dir = None;
-                } else if in_catalog {
-                    current_field = Some(field);
+                }
+                field if in_catalog => {
+                    current_field = Some(field.to_string());
                     current_text.clear();
                 }
-            }
+                _ => {}
+            },
             Ok(Event::Text(text)) if in_catalog && current_field.is_some() => {
-                current_text.push_str(&text.unescape().map_err(|e| e.to_string())?);
+                current_text.push_str(text.as_ref());
             }
-            Ok(Event::End(tag)) => {
-                let field = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
-                if field == "catalog" {
+            Ok(Event::GeneralRef(reference)) if in_catalog && current_field.is_some() => {
+                let raw = format!("&{};", reference.as_ref());
+                current_text
+                    .push_str(&quick_xml::escape::unescape(&raw).map_err(|e| e.to_string())?);
+            }
+            Ok(Event::End(tag)) => match tag.name().as_ref() {
+                "catalog" => {
                     if let (Some(name), Some(location), Some(dir)) = (
                         current_name.take(),
                         current_location.take(),
@@ -105,20 +109,22 @@ pub fn parse_opencpn_chart_sources(xml: &str) -> Result<Vec<OpenCPNChartSourceRe
                         }
                     }
                     in_catalog = false;
-                } else if in_catalog {
+                }
+                field if in_catalog => {
                     let value = std::mem::take(&mut current_text).trim().to_string();
                     current_field = None;
                     if value.is_empty() {
                         continue;
                     }
-                    match field.as_str() {
+                    match field {
                         "name" => current_name = Some(value),
                         "location" => current_location = Some(value),
                         "dir" => current_dir = Some(value),
                         _ => {}
                     }
                 }
-            }
+                _ => {}
+            },
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(error) => return Err(error.to_string()),
@@ -190,6 +196,24 @@ mod tests {
                 .find(|source| source.folder == "US_CA")
                 .map(|source| source.catalog_filename.as_str()),
             Some("CA_ENCProdCat.xml")
+        );
+    }
+
+    #[test]
+    fn parse_opencpn_chart_sources_unescapes_entities_in_text() {
+        let xml = r#"<chart_sources>
+  <catalog>
+    <name>US &amp; CA</name>
+    <location>https://example.test/CA.xml?a=1&amp;b=2</location>
+    <dir>{USERDATA}/ENC/US_CA</dir>
+  </catalog>
+</chart_sources>"#;
+        let sources = parse_opencpn_chart_sources(xml).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, "US & CA");
+        assert_eq!(
+            sources[0].catalog_url,
+            "https://example.test/CA.xml?a=1&b=2"
         );
     }
 
