@@ -178,27 +178,14 @@ fn sync_source(
     let catalog_path = chart_dir.join(source.catalog_filename);
 
     if options.catalog_only {
-        download_catalog(
-            &catalog_url,
-            &chart_dir,
-            source.catalog_filename,
-            log,
-            stager,
-        )?;
+        download_catalog(&catalog_url, &catalog_path, log, stager)?;
         return Ok(Synced::default());
     }
 
     // Load before the catalog is replaced: the first time, editions are
     // seeded from the catalog the last run left.
     let mut installed = Installed::load(&chart_dir, &catalog_path)?;
-
-    download_catalog(
-        &catalog_url,
-        &chart_dir,
-        source.catalog_filename,
-        log,
-        stager,
-    )?;
+    download_catalog(&catalog_url, &catalog_path, log, stager)?;
 
     let catalog = parse_catalog(&catalog_path)?;
     routine(
