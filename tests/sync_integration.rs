@@ -98,6 +98,24 @@ fn downloads(server: &MockHttpServer) -> usize {
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Point `config` at a fake `opencpn` in `dir` that accepts every in-place
+/// chart update request and appends its arguments to the returned file.
+#[cfg(unix)]
+fn fake_opencpn(dir: &TempDir, config: &mut enc_sync::Config) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let calls = dir.path().join("opencpn-calls.txt");
+    let script = dir.path().join("opencpn");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    config.update_running_opencpn = true;
+    config.opencpn_path = Some(script);
+    calls
+}
+
 /// A CA sync against `server`, with charts under a new temporary directory.
 fn ca_sync(server: &MockHttpServer) -> (TempDir, enc_sync::Config) {
     let chart_home = TempDir::new().unwrap();
@@ -224,7 +242,10 @@ fn an_unreadable_catalog_cell_is_reported_and_the_rest_synced() {
         build_cell_zip("US5CA01M", b"good-cell"),
         build_cell_zip("US5FL01M", b"unused"),
     );
-    let (chart_home, config) = ca_sync(&server);
+    #[allow(unused_mut)]
+    let (chart_home, mut config) = ca_sync(&server);
+    #[cfg(unix)]
+    let opencpn_calls = fake_opencpn(&chart_home, &mut config);
     let ca = chart_home.path().join("ENC/US_CA");
     let base_url = &server.base_url;
     server.set_catalog(format!(
@@ -251,6 +272,12 @@ fn an_unreadable_catalog_cell_is_reported_and_the_rest_synced() {
     );
     let editions = std::fs::read_to_string(ca.join("enc-sync-editions.dat")).unwrap();
     assert!(editions.contains("\nus5ca01m 1 0\n"), "{editions}");
+    // OpenCPN is still asked to load the cell that was downloaded.
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::read_to_string(opencpn_calls).unwrap(),
+        "--remote --update_charts\n"
+    );
 }
 
 #[cfg(not(windows))]

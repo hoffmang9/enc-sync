@@ -15,10 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compares each cell's edition and update number (`edtn`, `updn`) with the one
   it installed, recorded in a new `enc-sync-editions.dat` in each chart folder,
   and downloads a cell only if it is new, missing from disk, or changed.
-  Existing installs are not downloaded again: cells whose zip is at least as
-  new as the catalog's, or as the previous run's catalog with an unchanged
-  edition, count as current. `chartdldr_pi.dat` dates follow the catalog for
-  current cells, so Chart Downloader sees them as up to date.
+  Existing installs are not downloaded again: the first run takes each
+  installed cell's edition from the catalog the previous run left in the
+  folder, if the cell's zip in `chartdldr_pi.dat` is at least as new as that
+  catalog lists, and downloads only cells whose edition has changed since.
+  `chartdldr_pi.dat` dates follow the catalog for current cells, so Chart
+  Downloader sees them as up to date.
 - Restarting OpenCPN no longer leaves it closed. enc-sync waited a fixed 3
   seconds after `opencpn --remote -q`; OpenCPN can take over a minute to exit,
   and starting it while it was still exiting did nothing (on macOS `open -a`
@@ -27,9 +29,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that it is running, and starts it once more if not. If OpenCPN does not exit
   in time, it is left running and the run reports an error. When starting an
   OpenCPN that is not running, enc-sync does not start a second one if it has
-  meanwhile appeared.
+  meanwhile appeared. Only the current user's OpenCPN processes count.
 - US Army Corps inland (IENC) catalogs parse again. They now give dates as
   `MM/DD/YYYY` and times as `HH:MM`, which failed the whole catalog.
+- A catalog cell with an unreadable date no longer fails the whole catalog: it
+  is logged and skipped, the other cells are synced, and the run reports the
+  folder as failed. The same goes for cell names other than letters, digits,
+  `_` and `-`, which could otherwise add lines to `chartdldr_pi.dat` or point
+  outside the chart folder. Two-digit IENC years are rejected instead of read
+  as the year 26.
+- When some cells in a folder fail to download, the cells that did download
+  are now loaded into OpenCPN. Before, the failure dropped them from the count,
+  so OpenCPN was not told to reload unless another folder changed.
 
 ### Security
 

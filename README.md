@@ -154,7 +154,8 @@ If `--config` is omitted, `enc-sync` looks for config in this order:
 2. `~/.enc-sync/config.toml`
 
 While downloading, logs show progress as
-`Downloading <cell> (N of total, edition E update U)`.
+`[<folder>] Downloading <cell> (N of total, edition E update U)`, for example
+`[US_CA] Downloading US5CA01M (3 of 5, edition 12 update 3)`.
 
 ### Which cells are downloaded
 
@@ -173,13 +174,21 @@ the catalog's date for cells that are current, so Chart Downloader lists them
 as up to date too.
 
 Cells installed before enc-sync recorded editions (by an earlier enc-sync or
-by Chart Downloader) are not all downloaded again: a cell counts as current
-if its zip in `chartdldr_pi.dat` is at least as new as the catalog's, or at
-least as new as the one in the catalog the previous run left in the folder,
-with the same edition and update as now. Other cells are downloaded once.
+by Chart Downloader) are not all downloaded again. The first time enc-sync
+finds a folder without `enc-sync-editions.dat`, it reads the catalog the
+previous run left there, before replacing it. A cell whose zip date in
+`chartdldr_pi.dat` is at least the date that catalog lists is taken to have the
+edition and update it lists. Cells still at that edition and update are not
+downloaded; others, and cells with no such record, are downloaded once.
 
 Catalogs without edition numbers (US Army Corps inland catalogs) are compared
-by date as before.
+by date only: a cell is downloaded if its zip in the catalog is newer than the
+date recorded for it in `chartdldr_pi.dat`, or if it has none.
+
+A catalog cell enc-sync cannot use (a name other than letters, digits, `_` and
+`-`, or a date it cannot read) is logged and skipped. The other cells in the
+catalog are still synced and loaded into OpenCPN, and the run then exits with
+an error naming the folder.
 
 ### Catalog-only mode
 
@@ -228,7 +237,7 @@ Optional flags:
 - `inland = true` — sync US Army Corps folders `US_INLAND`, `US_INLAND_BUOYS`,
   `US_INLAND_OVERLAYS`
 
-When chart downloads succeed, enc-sync runs
+When a run downloaded any cells (even if others failed), enc-sync runs
 `opencpn --remote --update_charts`. A running OpenCPN then rescans its chart
 folders and updates its chart database in place, without a restart, the same
 as *Scan Charts and Update Database* in the chart settings. If OpenCPN reports
@@ -248,8 +257,9 @@ seconds, and starts it once more if not. If OpenCPN has not exited after 3
 minutes, enc-sync leaves it running and reports an error instead of starting
 a second copy. When OpenCPN is not running, enc-sync starts it if
 `restart_opencpn` is set; otherwise the charts load on the next start.
-enc-sync finds OpenCPN among your processes by name (`opencpn`, or the name of
-the `opencpn_path` executable) using `ps`, or `tasklist` on Windows. Set `opencpn_path` to use an
+enc-sync finds OpenCPN among your own processes (not other users') by name
+(`opencpn`, or the name of the `opencpn_path` executable), using `ps`, or
+`tasklist` on Windows. Set `opencpn_path` to use an
 OpenCPN executable that is not on `PATH` or in `/Applications`; enc-sync checks
 that it exists before downloading anything.
 
