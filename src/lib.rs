@@ -34,19 +34,18 @@ mod sources;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_env;
 
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread;
 
 use anyhow::{anyhow, bail, Result};
 
-pub use catalog::{parse_catalog, Cell};
+pub use catalog::{parse_catalog, Cell, Edition};
 pub use config::{home_dir, load_config, Config};
 pub use sources::ChartSource;
 
 use atomic_file::Stager;
-use charts::{
-    cell_key, download_catalog, download_cell, load_update_data, needs_update, save_update_data,
-};
+use charts::{cell_key, download_catalog, download_cell, Installed};
 use config::prepare_chart_dir;
 use logging::{routine, LogOptions};
 use opencpn::{reload_charts, OpenCpnOptions};
@@ -157,18 +156,36 @@ fn sync_source(
 ) -> Result<usize> {
     let chart_dir = source.chart_dir(enc_root);
     prepare_chart_dir(&chart_dir)?;
+    let catalog_url = source.resolve_catalog_url(config);
+
+    if options.catalog_only {
+        download_catalog(
+            &catalog_url,
+            &chart_dir,
+            source.catalog_filename,
+            log,
+            stager,
+        )?;
+        return Ok(0);
+    }
+
+    let mut installed = Installed::load(&chart_dir)?;
+    // Until editions are recorded here, the catalog the last run left behind
+    // tells which edition the installed cells are. Read it before it is
+    // replaced.
+    let previous = if installed.has_editions() {
+        BTreeMap::new()
+    } else {
+        previous_catalog(&chart_dir.join(source.catalog_filename))
+    };
 
     let catalog_path = download_catalog(
-        &source.resolve_catalog_url(config),
+        &catalog_url,
         &chart_dir,
         source.catalog_filename,
         log,
         stager,
     )?;
-
-    if options.catalog_only {
-        return Ok(0);
-    }
 
     let cells = parse_catalog(&catalog_path)?;
     routine(
@@ -180,13 +197,17 @@ fn sync_source(
         ),
     );
 
-    let mut update_data = load_update_data(&chart_dir)?;
-    let pending: Vec<_> = cells
-        .into_iter()
-        .filter(|cell| needs_update(&chart_dir, cell, &update_data))
-        .collect();
+    let mut pending = Vec::new();
+    for cell in cells {
+        if installed.is_current(&chart_dir, &cell, previous.get(&cell_key(&cell.name))) {
+            installed.record_current(&cell);
+        } else {
+            pending.push(cell);
+        }
+    }
 
     if pending.is_empty() {
+        installed.save(&chart_dir, stager)?;
         routine(
             log,
             &format!("All cells up to date in {}", chart_dir.display()),
@@ -202,8 +223,12 @@ fn sync_source(
     let mut updated = 0usize;
     let mut cell_failed = Vec::new();
     for (index, cell) in pending.into_iter().enumerate() {
+        let edition = cell
+            .edition
+            .map(|edition| format!(", {edition}"))
+            .unwrap_or_default();
         log::info!(
-            "[{}] Downloading {} ({} of {total})",
+            "[{}] Downloading {} ({} of {total}{edition})",
             source.folder,
             cell.name,
             index + 1
@@ -211,7 +236,7 @@ fn sync_source(
         let download_result = download_cell(&chart_dir, &cell, stager);
         match download_result {
             Ok(()) => {
-                update_data.insert(cell_key(&cell.name), cell.timestamp);
+                installed.record_download(&cell);
                 updated += 1;
             }
             Err(error) => {
@@ -225,9 +250,7 @@ fn sync_source(
             }
         }
     }
-    if updated > 0 {
-        save_update_data(&chart_dir, &update_data, stager)?;
-    }
+    installed.save(&chart_dir, stager)?;
     if cell_failed.is_empty() {
         return Ok(updated);
     }
@@ -243,6 +266,27 @@ fn sync_source(
         message.push_str(&format!(" ... and {} more", cell_failed.len() - 10));
     }
     Err(anyhow!(message))
+}
+
+/// The cells of the catalog a previous run left at `path`, by [`cell_key`];
+/// empty if there is none or it cannot be read.
+fn previous_catalog(path: &std::path::Path) -> BTreeMap<String, Cell> {
+    if !path.is_file() {
+        return BTreeMap::new();
+    }
+    match parse_catalog(path) {
+        Ok(cells) => cells
+            .into_iter()
+            .map(|cell| (cell_key(&cell.name), cell))
+            .collect(),
+        Err(error) => {
+            log::warn!(
+                "Cannot read the previous catalog {}: {error:#}",
+                path.display()
+            );
+            BTreeMap::new()
+        }
+    }
 }
 
 fn finalize(failed: Vec<String>) -> Result<()> {

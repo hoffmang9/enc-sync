@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
@@ -10,7 +11,26 @@ use quick_xml::Reader;
 pub struct Cell {
     pub name: String,
     pub url: String,
+    /// When the cell's zip was built (NOAA) or posted (IENC), in Unix seconds.
     pub timestamp: i64,
+    /// The cell's edition and update number. NOAA catalogs give them
+    /// (`edtn`, `updn`); `None` for catalogs that do not (IENC).
+    pub edition: Option<Edition>,
+}
+
+/// An ENC cell's edition and update number. A cell's content changes only
+/// with these: NOAA rebuilds every cell's zip each night, so its zip date
+/// changes even when its content does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edition {
+    pub edition: u32,
+    pub update: u32,
+}
+
+impl fmt::Display for Edition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "edition {} update {}", self.edition, self.update)
+    }
 }
 
 pub fn parse_catalog(catalog_path: &Path) -> Result<Vec<Cell>> {
@@ -110,6 +130,8 @@ struct CellBuilder {
     s57_url: Option<String>,
     s57_date: Option<String>,
     s57_time: Option<String>,
+    edtn: Option<String>,
+    updn: Option<String>,
 }
 
 impl CellBuilder {
@@ -150,6 +172,8 @@ impl CellBuilder {
             "location" if self.in_s57_file => self.s57_url = Some(value.trim().to_string()),
             "date_posted" if self.in_s57_file => self.s57_date = Some(value.trim().to_string()),
             "time_posted" if self.in_s57_file => self.s57_time = Some(value.trim().to_string()),
+            "edtn" => self.edtn = Some(value.trim().to_string()),
+            "updn" => self.updn = Some(value.trim().to_string()),
             _ => {}
         }
     }
@@ -184,10 +208,25 @@ impl CellBuilder {
             return Ok(None);
         };
 
+        let edition = match (self.edtn, self.updn) {
+            (Some(edtn), Some(updn)) => match (edtn.parse(), updn.parse()) {
+                (Ok(edition), Ok(update)) => Some(Edition { edition, update }),
+                _ => {
+                    log::warn!(
+                        "Catalog cell {name} has an invalid edition ({edtn}) or update \
+                         number ({updn}); comparing its zip date instead"
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+
         Ok(Some(Cell {
             name,
             url,
             timestamp,
+            edition,
         }))
     }
 }
@@ -247,6 +286,52 @@ mod tests {
     }
 
     #[test]
+    fn parse_catalog_reads_editions() {
+        let dir = TempDir::new().unwrap();
+        let catalog_path = dir.path().join("ENCProdCat.xml");
+        let cell = |name: &str, fields: &str| {
+            format!(
+                "<cell><name>{name}</name>\
+                 <zipfile_location>https://charts.noaa.gov/{name}.zip</zipfile_location>\
+                 <zipfile_datetime_iso8601>2026-12-07T05:46:04Z</zipfile_datetime_iso8601>\
+                 {fields}</cell>"
+            )
+        };
+        let xml = [
+            cell(
+                "US5CA01M",
+                "<edtn>10</edtn><updn>1</updn><uadt>2025-12-09</uadt>",
+            ),
+            cell("US5CA02M", "<edtn> 2 </edtn><updn>0</updn>"),
+            cell("US5CA03M", "<edtn>3</edtn>"),
+            cell("US5CA04M", "<updn>3</updn>"),
+            cell("US5CA05M", "<edtn>x</edtn><updn>1</updn>"),
+            cell("US5CA06M", "<edtn>1</edtn><updn>-1</updn>"),
+        ]
+        .concat();
+        fs::write(&catalog_path, format!("<catalog>{xml}</catalog>")).unwrap();
+
+        let editions: Vec<_> = parse_catalog(&catalog_path)
+            .unwrap()
+            .into_iter()
+            .map(|cell| (cell.name, cell.edition))
+            .collect();
+        let edition = |edition, update| Some(Edition { edition, update });
+        assert_eq!(
+            editions,
+            [
+                ("US5CA01M".to_string(), edition(10, 1)),
+                ("US5CA02M".to_string(), edition(2, 0)),
+                // Incomplete or invalid: no edition, so zip dates are compared.
+                ("US5CA03M".to_string(), None),
+                ("US5CA04M".to_string(), None),
+                ("US5CA05M".to_string(), None),
+                ("US5CA06M".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
     fn parse_catalog_reports_invalid_required_timestamp() {
         let dir = TempDir::new().unwrap();
         let catalog_path = dir.path().join("ENCProdCat.xml");
@@ -296,5 +381,6 @@ mod tests {
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].name, "AR010001");
         assert_eq!(cells[0].url, "https://example.test/AR010001.zip");
+        assert_eq!(cells[0].edition, None);
     }
 }

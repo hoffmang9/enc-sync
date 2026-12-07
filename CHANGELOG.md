@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- NOAA ENC cells are no longer all downloaded again every night. NOAA now
+  rebuilds every cell's zip nightly, and enc-sync compared zip dates, so each
+  run downloaded every cell and restarted or reloaded OpenCPN. enc-sync now
+  compares each cell's edition and update number (`edtn`, `updn`) with the one
+  it installed, recorded in a new `enc-sync-editions.dat` in each chart folder,
+  and downloads a cell only if it is new, missing from disk, or changed.
+  Existing installs are not downloaded again: cells whose zip is at least as
+  new as the catalog's, or as the previous run's catalog with an unchanged
+  edition, count as current. `chartdldr_pi.dat` dates follow the catalog for
+  current cells, so Chart Downloader sees them as up to date.
 - Restarting OpenCPN no longer leaves it closed. enc-sync waited a fixed 3
   seconds after `opencpn --remote -q`; OpenCPN can take over a minute to exit,
   and starting it while it was still exiting did nothing (on macOS `open -a`

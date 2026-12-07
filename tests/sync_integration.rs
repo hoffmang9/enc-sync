@@ -2,7 +2,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{build_cell_zip, MockHttpServer};
+use common::{build_cell_zip, noaa_catalog_xml, MockHttpServer};
 use enc_sync::{load_config, run, run_with_options, RunOptions};
 use tempfile::TempDir;
 
@@ -90,6 +90,97 @@ fn sync_downloads_state_folder_and_skips_when_up_to_date() {
             .load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+}
+
+fn downloads(server: &MockHttpServer) -> usize {
+    server
+        .zip_downloads
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A CA sync against `server`, with charts under a new temporary directory.
+fn ca_sync(server: &MockHttpServer) -> (TempDir, enc_sync::Config) {
+    let chart_home = TempDir::new().unwrap();
+    let config_path = chart_home.path().join("enc-sync.toml");
+    write_config(
+        &config_path,
+        &chart_home.path().display().to_string(),
+        &server.base_url,
+    );
+    let config = load_config(&config_path).unwrap();
+    (chart_home, config)
+}
+
+#[test]
+fn nightly_zip_rebuilds_are_not_downloaded_but_new_updates_are() {
+    let server = MockHttpServer::start(
+        build_cell_zip("US5CA01M", b"edition-12-update-3"),
+        build_cell_zip("US5FL01M", b"unused"),
+    );
+    let (chart_home, config) = ca_sync(&server);
+    let ca = chart_home.path().join("ENC/US_CA");
+    let base_url = &server.base_url;
+
+    server.set_catalog(noaa_catalog_xml(base_url, "2026-12-07T05:46:04Z", 12, 3));
+    run(&config).expect("first sync");
+    assert_eq!(downloads(&server), 1);
+    let editions = std::fs::read_to_string(ca.join("enc-sync-editions.dat")).unwrap();
+    assert!(editions.contains("\nus5ca01m 12 3\n"), "{editions}");
+
+    // NOAA rebuilt the zip overnight: newer zip date, same edition and update.
+    server.set_catalog(noaa_catalog_xml(base_url, "2026-12-08T05:46:04Z", 12, 3));
+    run(&config).expect("sync after a rebuild");
+    assert_eq!(downloads(&server), 1, "a rebuilt zip was downloaded");
+    // chartdldr_pi.dat follows the catalog, so Chart Downloader sees the cell
+    // as current too.
+    let dat = std::fs::read_to_string(ca.join("chartdldr_pi.dat")).unwrap();
+    assert!(dat.contains("us5ca01m 1796708764"), "{dat}");
+
+    // A new update is downloaded, and so is a new edition.
+    server.set_catalog(noaa_catalog_xml(base_url, "2026-12-09T05:46:04Z", 12, 4));
+    run(&config).expect("sync after an update");
+    assert_eq!(downloads(&server), 2);
+    server.set_catalog(noaa_catalog_xml(base_url, "2026-12-10T05:46:04Z", 13, 0));
+    run(&config).expect("sync after a new edition");
+    assert_eq!(downloads(&server), 3);
+    let editions = std::fs::read_to_string(ca.join("enc-sync-editions.dat")).unwrap();
+    assert!(editions.contains("\nus5ca01m 13 0\n"), "{editions}");
+
+    // A cell missing from disk is downloaded again.
+    std::fs::remove_dir_all(ca.join("US5CA01M")).unwrap();
+    run(&config).expect("sync after the cell was removed");
+    assert_eq!(downloads(&server), 4);
+    assert!(ca.join("US5CA01M/US5CA01M.000").is_file());
+}
+
+#[test]
+fn installs_without_recorded_editions_use_the_previous_catalog() {
+    let server = MockHttpServer::start(
+        build_cell_zip("US5CA01M", b"edition-12-update-3"),
+        build_cell_zip("US5FL01M", b"unused"),
+    );
+    let (chart_home, config) = ca_sync(&server);
+    let ca = chart_home.path().join("ENC/US_CA");
+    let base_url = &server.base_url;
+
+    // Installed by an enc-sync that did not record editions (or by Chart
+    // Downloader): chartdldr_pi.dat and the catalog it used, nothing else.
+    server.set_catalog(noaa_catalog_xml(base_url, "2026-12-07T05:46:04Z", 12, 3));
+    run(&config).expect("first sync");
+    std::fs::remove_file(ca.join("enc-sync-editions.dat")).unwrap();
+
+    // Rebuilt overnight: the previous catalog shows the edition is unchanged.
+    server.set_catalog(noaa_catalog_xml(base_url, "2026-12-08T05:46:04Z", 12, 3));
+    run(&config).expect("sync after a rebuild");
+    assert_eq!(downloads(&server), 1, "a rebuilt zip was downloaded");
+    let editions = std::fs::read_to_string(ca.join("enc-sync-editions.dat")).unwrap();
+    assert!(editions.contains("\nus5ca01m 12 3\n"), "{editions}");
+
+    // Same again, but the cell was updated since the previous catalog.
+    std::fs::remove_file(ca.join("enc-sync-editions.dat")).unwrap();
+    server.set_catalog(noaa_catalog_xml(base_url, "2026-12-09T05:46:04Z", 12, 4));
+    run(&config).expect("sync after an update");
+    assert_eq!(downloads(&server), 2);
 }
 
 #[cfg(not(windows))]

@@ -8,9 +8,9 @@ OpenCPN builds, restarts it with a full chart database rebuild, `-D`).
 The tool mirrors OpenCPN's Chart Downloader layout: each NOAA or US Army Corps
 catalog syncs into its own folder under `{chart_dir}/ENC/` (for example
 `ENC/US_CA`, `ENC/US_OR`, `ENC/US_REGION14`, `ENC/US_INLAND`). Within each
-folder, enc-sync downloads the catalog, compares cell timestamps to
-`chartdldr_pi.dat`, updates changed cells, and extracts zips with the same
-`ENC_ROOT/` strip used by the plugin.
+folder, enc-sync downloads the catalog, downloads the cells that are new or
+have a new edition or update (see [Which cells are downloaded](#which-cells-are-downloaded)),
+and extracts zips with the same `ENC_ROOT/` strip used by the plugin.
 
 NOAA publishes ENC updates **every weekday evening** (Monday–Friday).
 
@@ -153,7 +153,33 @@ If `--config` is omitted, `enc-sync` looks for config in this order:
 1. `./enc-sync.toml` in the current directory
 2. `~/.enc-sync/config.toml`
 
-While downloading, logs show progress as `Downloading <cell> (N of total)`.
+While downloading, logs show progress as
+`Downloading <cell> (N of total, edition E update U)`.
+
+### Which cells are downloaded
+
+NOAA rebuilds every cell's zip each night, so a zip's date changes even when
+the chart in it has not. enc-sync therefore goes by each cell's edition and
+update number (`edtn`, `updn` in NOAA's catalog) and downloads a cell only
+when:
+
+- it is new, or its folder is missing from disk, or
+- its edition or update number differs from the one enc-sync installed.
+
+enc-sync records the edition and update of each cell it installs in
+`enc-sync-editions.dat` in each chart folder. It also keeps the zip date of
+each cell in `chartdldr_pi.dat`, as Chart Downloader does, and moves it up to
+the catalog's date for cells that are current, so Chart Downloader lists them
+as up to date too.
+
+Cells installed before enc-sync recorded editions (by an earlier enc-sync or
+by Chart Downloader) are not all downloaded again: a cell counts as current
+if its zip in `chartdldr_pi.dat` is at least as new as the catalog's, or at
+least as new as the one in the catalog the previous run left in the folder,
+with the same edition and update as now. Other cells are downloaded once.
+
+Catalogs without edition numbers (US Army Corps inland catalogs) are compared
+by date as before.
 
 ### Catalog-only mode
 
