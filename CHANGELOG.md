@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- enc-sync can make a running OpenCPN load new charts through the
+  [chart_reload_pi](https://github.com/hoffmang9/chart_reload_pi) plugin,
+  without a restart and without an OpenCPN build that has `--update_charts`.
+  When the plugin runs in OpenCPN, enc-sync asks it first; otherwise it uses
+  `--update_charts` or restarts OpenCPN as before. A new `opencpn_data_dir`
+  setting points enc-sync at OpenCPN's data folder when it is not the usual
+  one.
+
 ## [1.0.0-rc6] - 2026-12-07
 
 ### Fixed

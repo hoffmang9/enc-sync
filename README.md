@@ -247,8 +247,15 @@ Optional flags:
 - `inland = true` — sync US Army Corps folders `US_INLAND`, `US_INLAND_BUOYS`,
   `US_INLAND_OVERLAYS`
 
-When a run downloaded any cells (even if others failed), enc-sync runs
-`opencpn --remote --update_charts`. A running OpenCPN then rescans its chart
+When a run downloaded any cells (even if others failed), enc-sync asks a
+running OpenCPN to load them, in this order:
+
+1. Through the [chart_reload_pi](https://github.com/hoffmang9/chart_reload_pi)
+   plugin, if it is installed and enabled in the running OpenCPN (see below).
+2. With `opencpn --remote --update_charts`, if the OpenCPN build has it.
+3. By restarting OpenCPN, if `restart_opencpn` is set.
+
+`opencpn --remote --update_charts` makes a running OpenCPN rescan its chart
 folders and updates its chart database in place, without a restart, the same
 as *Scan Charts and Update Database* in the chart settings. If OpenCPN reports
 it is busy (already updating, still starting, or its settings dialog is open),
@@ -272,6 +279,29 @@ enc-sync finds OpenCPN among your own processes (not other users') by name
 `tasklist` on Windows. Set `opencpn_path` to use an
 OpenCPN executable that is not on `PATH` or in `/Applications`; enc-sync checks
 that it exists before downloading anything.
+
+### The chart_reload plugin
+
+Released OpenCPN versions (5.14 and earlier) have no `--update_charts`, so
+without help enc-sync has to restart OpenCPN to load new charts. The
+[chart_reload_pi](https://github.com/hoffmang9/chart_reload_pi) plugin lets
+it reload them in place instead: install it in OpenCPN and enable it under
+*Options → Plugins*. When charts change, enc-sync finds the plugin by the
+`alive` file it keeps in OpenCPN's data folder (checking that the OpenCPN it
+names is running), drops a request file next to it, and waits up to a minute
+for the answer. The plugin then starts the same in-place update as *Scan
+Charts and Update Database*. It also restarts OpenCPN's main timers, which
+5.14 leaves stopped after an in-place update made for a plugin (own ship and
+AIS freeze otherwise).
+
+If the plugin does not answer within the minute (its settings dialog is open,
+say), enc-sync leaves OpenCPN running: the request stays queued and the plugin
+reloads the charts when it can. If the plugin reports a failure, enc-sync
+falls back to restarting OpenCPN as above. The request files live in OpenCPN's
+data folder (`~/Library/Preferences/opencpn` on macOS, `~/.opencpn` on Linux,
+`C:\ProgramData\opencpn` on Windows), never in `chart_dir`, so a synced chart
+folder cannot carry a request to another computer. Set `opencpn_data_dir` if
+OpenCPN uses another folder (`--configdir` or a portable install).
 
 `chart_dir` can live in a folder synced by iCloud Drive or similar (on macOS,
 `~/Documents` often is). enc-sync extracts cell zips in memory, writes every

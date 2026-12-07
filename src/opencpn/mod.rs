@@ -1,6 +1,8 @@
 //! Making OpenCPN load changed charts: ask a running OpenCPN to update its
-//! chart database in place, or start or restart it ([`restart`]).
+//! chart database in place (through the chart_reload_pi plugin, [`plugin`],
+//! or `--update_charts`), or start or restart it ([`restart`]).
 
+mod plugin;
 mod processes;
 mod restart;
 
@@ -19,6 +21,10 @@ use restart::{bring_up, Host, SystemHost, Timing};
 
 /// How long to wait for `opencpn --remote --update_charts` to answer.
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for the chart_reload plugin to answer (it checks for
+/// requests every second), and how often to look. Documented in README.md.
+const PLUGIN_TIMEOUT: Duration = Duration::from_secs(60);
+const PLUGIN_POLL: Duration = Duration::from_millis(250);
 /// Attempts (first try plus retries) while a running OpenCPN reports its
 /// chart database busy, and the wait between them. Documented in README.md.
 const BUSY_ATTEMPTS: u32 = 5;
@@ -37,6 +43,9 @@ pub(crate) struct OpenCpnOptions {
     pub rebuild_db: bool,
     /// OpenCPN executable, already expanded and checked by `load_config`.
     pub path: Option<PathBuf>,
+    /// OpenCPN's data folder, where the chart_reload plugin takes requests;
+    /// `None` for the platform default.
+    pub data_dir: Option<PathBuf>,
 }
 
 impl From<&Config> for OpenCpnOptions {
@@ -46,6 +55,7 @@ impl From<&Config> for OpenCpnOptions {
             restart: config.restart_opencpn,
             rebuild_db: config.rebuild_chart_db,
             path: config.opencpn_path.clone(),
+            data_dir: config.opencpn_data_dir.clone(),
         }
     }
 }
@@ -130,6 +140,7 @@ pub(crate) fn reload_charts(opts: &OpenCpnOptions) -> Result<()> {
     reload_charts_with(
         opts,
         || find_opencpn(opts),
+        |opencpn| request_plugin_reload(opts, opencpn),
         |opencpn| {
             update_with_retries(
                 || request_update(opencpn, REMOTE_TIMEOUT),
@@ -142,12 +153,14 @@ pub(crate) fn reload_charts(opts: &OpenCpnOptions) -> Result<()> {
     )
 }
 
-/// [`reload_charts`] with the OpenCPN lookup, the in-place update request
-/// (including retries), the [`Host`] for the OpenCPN found, and the restart
-/// waits passed in.
+/// [`reload_charts`] with the OpenCPN lookup, the request to the
+/// chart_reload plugin (`None` when no plugin is running), the
+/// `--update_charts` request (including retries), the [`Host`] for the
+/// OpenCPN found, and the restart waits passed in.
 fn reload_charts_with<H: Host>(
     opts: &OpenCpnOptions,
     find: impl FnOnce() -> Option<PathBuf>,
+    plugin: impl FnOnce(&Path) -> Option<RemoteUpdate>,
     update: impl FnOnce(&Path) -> RemoteUpdate,
     host: impl FnOnce(&Path) -> H,
     timing: Timing,
@@ -161,7 +174,10 @@ fn reload_charts_with<H: Host>(
         return Ok(());
     };
 
-    let outcome = opts.update_running.then(|| update(&opencpn));
+    // The plugin first: it works on OpenCPN releases without --update_charts.
+    let outcome = opts
+        .update_running
+        .then(|| plugin(&opencpn).unwrap_or_else(|| update(&opencpn)));
     match &outcome {
         Some(outcome @ (RemoteUpdate::Started | RemoteUpdate::NotRunning)) => {
             log::info!("{outcome}")
@@ -183,6 +199,24 @@ fn reload_charts_with<H: Host>(
         Action::Restart => true,
     };
     bring_up(&mut host(&opencpn), quit_running, opts.rebuild_db, timing)
+}
+
+/// Ask the chart_reload plugin to reload, if it runs in this user's OpenCPN.
+fn request_plugin_reload(opts: &OpenCpnOptions, opencpn: &Path) -> Option<RemoteUpdate> {
+    let pids = match processes::running_processes(&processes::process_names(opencpn)) {
+        Ok(pids) => pids,
+        Err(error) => {
+            log::warn!("Cannot list processes to look for OpenCPN: {error:#}");
+            return None;
+        }
+    };
+    let found = plugin::find(&plugin::data_dirs(opts.data_dir.as_deref()), &pids)?;
+    log::info!(
+        "Asking OpenCPN's chart_reload plugin {} (OpenCPN pid {}) to reload charts",
+        found.version,
+        found.pid
+    );
+    Some(plugin::request_reload(&found, PLUGIN_TIMEOUT, PLUGIN_POLL))
 }
 
 /// Call `request` until it returns something other than
@@ -341,6 +375,7 @@ mod tests {
             restart,
             rebuild_db: true,
             path: None,
+            data_dir: None,
         }
     }
 
@@ -400,6 +435,7 @@ mod tests {
                 looked_up = true;
                 found.then(|| PathBuf::from("/opt/opencpn"))
             },
+            |_| None,
             |_| {
                 requested = true;
                 outcome
@@ -409,6 +445,54 @@ mod tests {
         )
         .unwrap();
         (looked_up, requested, opencpn.events)
+    }
+
+    #[test]
+    fn a_running_plugin_is_asked_before_update_charts() {
+        let mut opencpn = FakeOpenCpn::new(&[100]);
+        // The plugin answers: --update_charts is not tried, nothing restarts.
+        let mut plugin_asked = false;
+        reload_charts_with(
+            &opts(true, true),
+            || Some(PathBuf::from("/opt/opencpn")),
+            |_| {
+                plugin_asked = true;
+                Some(RemoteUpdate::Started)
+            },
+            |_| unreachable!("--update_charts is not tried after the plugin"),
+            |_| &mut opencpn,
+            FAST,
+        )
+        .unwrap();
+        assert!(plugin_asked);
+        assert!(opencpn.events.is_empty());
+
+        // A plugin that cannot update falls back to restarting, like
+        // --update_charts would.
+        let mut opencpn = FakeOpenCpn::new(&[100]);
+        reload_charts_with(
+            &opts(true, true),
+            || Some(PathBuf::from("/opt/opencpn")),
+            |_| Some(RemoteUpdate::Failed("chart_reload plugin: no".into())),
+            |_| unreachable!("--update_charts is not tried after the plugin"),
+            |_| &mut opencpn,
+            FAST,
+        )
+        .unwrap();
+        assert_eq!(opencpn.events, ["quit", "launch -D while []"]);
+
+        // In-place updates off: the plugin is not asked either.
+        let mut opencpn = FakeOpenCpn::new(&[100]);
+        reload_charts_with(
+            &opts(false, true),
+            || Some(PathBuf::from("/opt/opencpn")),
+            |_| unreachable!("the plugin is not asked when update_running is off"),
+            |_| unreachable!("--update_charts is not tried when update_running is off"),
+            |_| &mut opencpn,
+            FAST,
+        )
+        .unwrap();
+        assert_eq!(opencpn.events, ["quit", "launch -D while []"]);
     }
 
     #[test]
