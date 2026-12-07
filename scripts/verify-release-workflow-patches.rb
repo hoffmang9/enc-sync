@@ -5,6 +5,7 @@
 require "json"
 require "open3"
 require "tempfile"
+require "tmpdir"
 require "yaml"
 
 ROOT = File.expand_path("..", __dir__)
@@ -124,6 +125,72 @@ def cleanup_ids_for_fixture(script, env)
     )
 
     [status.success?, stdout.lines.map(&:strip).reject(&:empty?), stderr]
+  end
+end
+
+# A stand-in for `gh` that serves the run's artifact list from a JSON state
+# file and records deletes. After a delete, the next FAKE_GH_STALE_LISTS list
+# reads still return the list as it was before the deletes, the way the
+# GitHub API can lag behind them.
+FAKE_GH = <<~'RUBY'
+  #!/usr/bin/env ruby
+  require "json"
+  path = ENV.fetch("FAKE_GH_STATE")
+  state = JSON.parse(File.read(path))
+  live = state["artifacts"].reject { |a| state["deleted"].include?(a["id"]) }
+  if ARGV[0] == "api" && ARGV[1] == "-X" && ARGV[2] == "DELETE"
+    id = ARGV[3].split("/").last.to_i
+    if state["deleted"].include?(id)
+      warn "gh: Not Found (HTTP 404)"
+      exit 1
+    end
+    state["snapshot"] ||= live
+    state["deleted"] << id
+    state["stale"] = Integer(ENV.fetch("FAKE_GH_STALE_LISTS", "0"))
+  elsif ARGV[0] == "api" && ARGV[1].to_s.end_with?("/artifacts")
+    if state["stale"].to_i.positive? && state["snapshot"]
+      state["stale"] -= 1
+      listed = state["snapshot"]
+    else
+      state["snapshot"] = nil
+      listed = live
+    end
+    puts JSON.generate("total_count" => listed.size, "artifacts" => listed)
+  else
+    warn "fake gh: unexpected arguments #{ARGV.inspect}"
+    exit 2
+  end
+  File.write(path, JSON.generate(state))
+RUBY
+
+# Run the cleanup script against FAKE_GH with the artifacts of
+# cleanup_ids_for_fixture; returns [success, stdout + stderr].
+def run_cleanup_with_lagging_list(script, env, stale_lists)
+  Dir.mktmpdir do |dir|
+    gh = File.join(dir, "gh")
+    File.write(gh, FAKE_GH)
+    File.chmod(0o755, gh)
+    state = File.join(dir, "state.json")
+    File.write(state, JSON.generate(
+      "artifacts" => [
+        { "id" => 101, "name" => "artifacts-build-local-x86_64-unknown-linux-musl" },
+        { "id" => 102, "name" => "enc-sync-0.1.0-pr.5.abcdef0" },
+        { "id" => 103, "name" => "artifacts-plan-dist-manifest" }
+      ],
+      "deleted" => []
+    ))
+    output, status = Open3.capture2e(
+      {
+        "PATH" => "#{dir}#{File::PATH_SEPARATOR}#{ENV.fetch('PATH')}",
+        "FAKE_GH_STATE" => state,
+        "FAKE_GH_STALE_LISTS" => stale_lists.to_s,
+        "CLEANUP_PAUSE_SECONDS" => "0",
+        "GITHUB_REPOSITORY" => "hoffmang9/enc-sync",
+        "GITHUB_RUN_ID" => "123"
+      }.merge(env),
+      script
+    )
+    [status.success?, output]
   end
 end
 
@@ -267,6 +334,22 @@ delete_all_success, delete_all_ids, delete_all_stderr = cleanup_ids_for_fixture(
 )
 unless delete_all_success && delete_all_ids == %w[101 102 103]
   errors << "cleanup DELETE_ALL mode selected #{delete_all_ids.inspect} (stderr: #{delete_all_stderr.strip})"
+end
+
+# The artifact list can lag behind deletes: cleanup must re-read it instead
+# of failing on the first stale read, and still fail when it never settles.
+keep = { "KEEP_ARTIFACT_NAME" => "enc-sync-0.1.0-pr.5.abcdef0" }
+ok, output = run_cleanup_with_lagging_list(CLEANUP_SCRIPT, keep, 1)
+unless ok && output.include?("Kept enc-sync-0.1.0-pr.5.abcdef0")
+  errors << "cleanup keep-one mode failed on a lagging artifact list:\n#{output}"
+end
+ok, output = run_cleanup_with_lagging_list(CLEANUP_SCRIPT, { "DELETE_ALL" => "true" }, 1)
+unless ok && output.include?("All workflow artifacts removed")
+  errors << "cleanup DELETE_ALL mode failed on a lagging artifact list:\n#{output}"
+end
+ok, output = run_cleanup_with_lagging_list(CLEANUP_SCRIPT, keep, 1000)
+unless !ok && output.include?("expected 1 artifact")
+  errors << "cleanup must fail when the artifact list never settles:\n#{output}"
 end
 
 if errors.empty?
