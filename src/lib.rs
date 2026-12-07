@@ -23,6 +23,7 @@
 //! `{chart_dir}/ENC/` (states, regions, Coast Guard districts, national,
 //! and US Army Corps inland catalogs).
 
+mod atomic_file;
 mod catalog;
 mod charts;
 mod config;
@@ -42,19 +43,20 @@ pub use catalog::{parse_catalog, Cell};
 pub use config::{home_dir, load_config, Config};
 pub use sources::ChartSource;
 
+use atomic_file::Stager;
 use charts::{
     cell_key, download_catalog, download_cell, load_update_data, needs_update, save_update_data,
 };
 use config::prepare_chart_dir;
 use logging::{routine, LogOptions};
-use opencpn::restart_opencpn;
+use opencpn::{reload_charts, OpenCpnOptions};
 use sources::{enc_root, select_sources};
 
 /// Controls whether enc-sync downloads chart cells or only refreshes catalogs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOptions {
     /// Download catalogs for selected sources, but do not download chart cells
-    /// or restart OpenCPN.
+    /// or reload charts in OpenCPN.
     pub catalog_only: bool,
     /// Reduce routine progress logs for cron; errors and download activity stay at info.
     pub cron: bool,
@@ -70,6 +72,8 @@ pub fn run(config: &Config) -> Result<()> {
 pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
     let enc_root = enc_root(config);
     prepare_chart_dir(&enc_root)?;
+    // Decide once per run where temporary files are staged (see atomic_file).
+    let stager = Stager::for_target(&enc_root)?;
     let selected = select_sources(config)?;
     let log = LogOptions::from(options);
 
@@ -97,10 +101,11 @@ pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
                 .map(|source| {
                     let folder = source.folder;
                     let enc_root = enc_root.clone();
+                    let stager = &stager;
                     let handle = scope.spawn(move || {
                         catch_unwind(AssertUnwindSafe(|| {
                             routine(log, &format!("Source {} → {}", source.name, folder));
-                            sync_source(config, &enc_root, source, options, log)
+                            sync_source(config, &enc_root, source, options, log, stager)
                         }))
                         .unwrap_or_else(|_| Err(anyhow!("sync worker panicked for {folder}")))
                     });
@@ -129,13 +134,13 @@ pub fn run_with_options(config: &Config, options: RunOptions) -> Result<()> {
     }
 
     if options.catalog_only {
-        routine(log, "Catalog-only mode; skipping OpenCPN restart");
+        routine(log, "Catalog-only mode; skipping OpenCPN chart reload");
         return finalize(failed);
     }
 
-    if updated > 0 && config.restart_opencpn {
-        restart_opencpn(config.rebuild_chart_db)?;
-    } else if updated == 0 {
+    if updated > 0 {
+        reload_charts(&OpenCpnOptions::from(config))?;
+    } else {
         log::info!("No chart files changed; leaving OpenCPN running");
     }
 
@@ -148,6 +153,7 @@ fn sync_source(
     source: &ChartSource,
     options: RunOptions,
     log: LogOptions,
+    stager: &Stager,
 ) -> Result<usize> {
     let chart_dir = source.chart_dir(enc_root);
     prepare_chart_dir(&chart_dir)?;
@@ -157,6 +163,7 @@ fn sync_source(
         &chart_dir,
         source.catalog_filename,
         log,
+        stager,
     )?;
 
     if options.catalog_only {
@@ -201,7 +208,7 @@ fn sync_source(
             cell.name,
             index + 1
         );
-        let download_result = download_cell(&chart_dir, &cell);
+        let download_result = download_cell(&chart_dir, &cell, stager);
         match download_result {
             Ok(()) => {
                 update_data.insert(cell_key(&cell.name), cell.timestamp);
@@ -219,7 +226,7 @@ fn sync_source(
         }
     }
     if updated > 0 {
-        save_update_data(&chart_dir, &update_data)?;
+        save_update_data(&chart_dir, &update_data, stager)?;
     }
     if cell_failed.is_empty() {
         return Ok(updated);

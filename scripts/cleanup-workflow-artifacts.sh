@@ -11,6 +11,9 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 DELETE_ALL="${DELETE_ALL:-false}"
 KEEP_NAME="${KEEP_ARTIFACT_NAME:-}"
 MAX_CLEANUP_PASSES="${MAX_CLEANUP_PASSES:-5}"
+# The artifact list can lag behind deletes, so each pass pauses before the
+# list is read again.
+CLEANUP_PAUSE_SECONDS="${CLEANUP_PAUSE_SECONDS:-3}"
 
 artifact_json() {
   if [[ -n "${ARTIFACTS_JSON:-}" ]]; then
@@ -76,6 +79,7 @@ if [[ "${1:-}" == "--print-delete-ids" ]]; then
 fi
 
 deleted=0
+deleted_ids=" "
 for (( pass=1; pass<=MAX_CLEANUP_PASSES; pass++ )); do
   pending_ids=()
   while IFS= read -r id; do
@@ -85,23 +89,23 @@ for (( pass=1; pass<=MAX_CLEANUP_PASSES; pass++ )); do
   if (( ${#pending_ids[@]} == 0 )); then
     break
   fi
+  if (( pass > 1 )); then
+    echo "cleanup pass ${pass}: ${#pending_ids[@]} artifact(s) still listed" >&2
+  fi
 
-  pass_failed=0
   for id in "${pending_ids[@]}"; do
+    # Deleting an artifact again (still listed only because the list lags)
+    # gets a 404, which delete_artifact treats as done.
     echo "Deleting artifact ${id}"
-    if delete_artifact "$id"; then
+    if delete_artifact "$id" && [[ "$deleted_ids" != *" ${id} "* ]]; then
       deleted=$((deleted + 1))
-    else
-      pass_failed=1
+      deleted_ids+="${id} "
     fi
   done
 
-  if (( pass_failed == 0 )); then
-    break
-  fi
-
-  echo "cleanup pass ${pass} incomplete; retrying after pause" >&2
-  sleep 3
+  # Re-read the list on the next pass only after a pause; stop once it shows
+  # nothing left to delete.
+  sleep "$CLEANUP_PAUSE_SECONDS"
 done
 
 echo "Deleted ${deleted} workflow artifact(s)"

@@ -217,17 +217,7 @@ mod tests {
     const OPENCPN_SOURCES_XML: &str = include_str!("../data/opencpn_enc_sources.xml");
 
     fn test_config(chart_dir: PathBuf) -> Config {
-        Config {
-            chart_dir,
-            states: vec![],
-            regions: vec![],
-            coast_guard_districts: vec![],
-            all_enc: false,
-            inland: false,
-            catalog_base_url: None,
-            restart_opencpn: false,
-            rebuild_chart_db: false,
-        }
+        Config::for_tests(chart_dir)
     }
 
     #[test]

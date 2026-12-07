@@ -15,11 +15,33 @@ fn write_config(config_path: &Path, chart_dir: &str, catalog_base_url: &str) {
 chart_dir = "{chart_dir}"
 catalog_base_url = "{catalog_base_url}"
 states = ["CA"]
+update_running_opencpn = false
 restart_opencpn = false
 rebuild_chart_db = false
 "#
     );
     std::fs::write(config_path, text).unwrap();
+}
+
+/// Every path under `root` that looks like a download zip or a temporary
+/// file (dot-prefixed), recursively. The test's own config file is ignored.
+fn transient_files(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                pending.push(path.clone());
+            }
+            if name.ends_with(".zip") || name.starts_with('.') {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 #[test]
@@ -48,6 +70,11 @@ fn sync_downloads_state_folder_and_skips_when_up_to_date() {
     let dat = std::fs::read_to_string(chart_base.join("ENC/US_CA/chartdldr_pi.dat")).unwrap();
     assert!(dat.contains(&format!("us5ca01m {CA_TIMESTAMP}")));
     assert!(chart_base.join("ENC/US_CA/CA_ENCProdCat.xml").is_file());
+
+    // Nothing transient anywhere under chart_dir (it may be synced by iCloud
+    // Drive or similar): no zips, no temporary or probe files.
+    let leftovers = transient_files(&chart_base);
+    assert!(leftovers.is_empty(), "unexpected files: {leftovers:?}");
 
     assert_eq!(
         server

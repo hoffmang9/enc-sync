@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{copy, Write};
+use std::fs;
+use std::io::{copy, Cursor, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use zip::read::ZipArchive;
 
+use crate::atomic_file::Stager;
 use crate::catalog::Cell;
 use crate::logging::{routine, LogOptions};
 
@@ -34,30 +35,18 @@ pub(crate) fn load_update_data(chart_dir: &Path) -> Result<BTreeMap<String, i64>
     Ok(data)
 }
 
-pub(crate) fn save_update_data(chart_dir: &Path, data: &BTreeMap<String, i64>) -> Result<()> {
+pub(crate) fn save_update_data(
+    chart_dir: &Path,
+    data: &BTreeMap<String, i64>,
+    stager: &Stager,
+) -> Result<()> {
     let path = chart_dir.join(UPDATE_DATA_FILENAME);
-    write_atomically(&path, |file| {
+    stager.write(&path, |file| {
         for (key, value) in data {
             writeln!(file, "{key} {value}")?;
         }
         Ok(())
     })
-}
-
-pub(crate) fn write_atomically(
-    path: &Path,
-    write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating temporary file near {}", path.display()))?;
-    write(tmp.as_file_mut())?;
-    tmp.as_file_mut()
-        .sync_all()
-        .with_context(|| format!("flushing temporary file for {}", path.display()))?;
-    tmp.persist(path)
-        .with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
 }
 
 pub(crate) fn local_cell_mtime(chart_dir: &Path, cell_name: &str) -> Option<i64> {
@@ -140,12 +129,13 @@ pub(crate) fn download_catalog(
     chart_dir: &Path,
     catalog_filename: &str,
     log: LogOptions,
+    stager: &Stager,
 ) -> Result<PathBuf> {
     let catalog_path = chart_dir.join(catalog_filename);
 
     routine(log, &format!("Downloading catalog {catalog_url}"));
     let catalog_url = catalog_url.to_string();
-    write_atomically(&catalog_path, |file| {
+    stager.write(&catalog_path, |file| {
         file.write_all(&fetch_url(&catalog_url)?)?;
         Ok(())
     })?;
@@ -153,14 +143,13 @@ pub(crate) fn download_catalog(
     Ok(catalog_path)
 }
 
-fn extract_enc_zip(zip_path: &Path, target_dir: &Path) -> Result<()> {
+fn extract_enc_zip(zip: impl Read + Seek, target_dir: &Path, stager: &Stager) -> Result<()> {
     fs::create_dir_all(target_dir)?;
     let target_dir = target_dir
         .canonicalize()
         .unwrap_or_else(|_| target_dir.to_path_buf());
 
-    let file = File::open(zip_path)?;
-    let mut archive = ZipArchive::new(file)?;
+    let mut archive = ZipArchive::new(zip)?;
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -188,8 +177,10 @@ fn extract_enc_zip(zip_path: &Path, target_dir: &Path) -> Result<()> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut outfile = File::create(&dest)?;
-        copy(&mut entry, &mut outfile)?;
+        stager.write(&dest, |file| {
+            copy(&mut entry, file)?;
+            Ok(())
+        })?;
     }
 
     Ok(())
@@ -214,21 +205,10 @@ fn zip_entry_rel_components(entry_name: &str) -> Result<Vec<Component<'_>>> {
     Ok(rel)
 }
 
-pub(crate) fn download_cell(chart_dir: &Path, cell: &Cell) -> Result<()> {
-    let zip_name = cell
-        .url
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(cell.name.as_str());
-    let zip_path = chart_dir.join(zip_name);
-
+pub(crate) fn download_cell(chart_dir: &Path, cell: &Cell, stager: &Stager) -> Result<()> {
+    // Extract from memory: no zip file is written to chart_dir.
     let bytes = fetch_url(&cell.url)?;
-    fs::write(&zip_path, bytes)?;
-
-    let extract_result = extract_enc_zip(&zip_path, chart_dir);
-    let _ = fs::remove_file(&zip_path);
-    extract_result?;
+    extract_enc_zip(Cursor::new(bytes), chart_dir, stager)?;
 
     let cell_dir = chart_dir.join(&cell.name);
     if cell_dir.is_dir() {
@@ -246,7 +226,12 @@ fn file_time_from_timestamp(timestamp: i64) -> filetime::FileTime {
 mod tests {
     use super::*;
     use crate::catalog::Cell;
+    use std::fs::File;
     use tempfile::TempDir;
+
+    fn stager(target: &Path) -> Stager {
+        Stager::for_target(target).unwrap()
+    }
 
     fn sample_cell(name: &str) -> Cell {
         Cell {
@@ -267,7 +252,7 @@ mod tests {
         let mut data = BTreeMap::new();
         data.insert("us5ca01m".to_string(), 1_700_000_000);
         data.insert("us5or02m".to_string(), 1_700_000_001);
-        save_update_data(chart_dir, &data).unwrap();
+        save_update_data(chart_dir, &data, &Stager::for_target(chart_dir).unwrap()).unwrap();
 
         let loaded = load_update_data(chart_dir).unwrap();
         assert_eq!(loaded, data);
@@ -362,11 +347,48 @@ mod tests {
             ],
         );
 
-        extract_enc_zip(&zip_path, &chart_dir).unwrap();
+        extract_enc_zip(
+            File::open(&zip_path).unwrap(),
+            &chart_dir,
+            &stager(dir.path()),
+        )
+        .unwrap();
 
         let chart_file = chart_dir.join("US5CA01M/US5CA01M.000");
         assert!(chart_file.is_file());
         assert_eq!(fs::read(&chart_file).unwrap(), b"chart-data");
+    }
+
+    fn entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn extract_enc_zip_from_memory_leaves_no_transient_files() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("cell.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("ENC_ROOT/US5CA01M/US5CA01M.000", b"chart-data"),
+                ("ENC_ROOT/US5CA01M/US5CA01M.001", b"update-1"),
+            ],
+        );
+        let chart_dir = dir.path().join("charts");
+        let bytes = fs::read(&zip_path).unwrap();
+
+        extract_enc_zip(Cursor::new(bytes), &chart_dir, &stager(dir.path())).unwrap();
+
+        assert_eq!(entry_names(&chart_dir), vec!["US5CA01M"]);
+        assert_eq!(
+            entry_names(&chart_dir.join("US5CA01M")),
+            vec!["US5CA01M.000", "US5CA01M.001"]
+        );
     }
 
     #[test]
@@ -380,7 +402,12 @@ mod tests {
             ("../escape.txt", b"nope"),
         ] {
             write_zip(&zip_path, &[entry]);
-            let error = extract_enc_zip(&zip_path, &chart_dir).unwrap_err();
+            let error = extract_enc_zip(
+                File::open(&zip_path).unwrap(),
+                &chart_dir,
+                &stager(dir.path()),
+            )
+            .unwrap_err();
             assert!(
                 error.to_string().contains("escapes target dir"),
                 "expected rejection for {}, got: {error:#}",

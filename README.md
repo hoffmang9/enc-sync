@@ -2,7 +2,8 @@
 
 Standalone cron-friendly tool that downloads updated US NOAA ENC cells into an
 [OpenCPN](https://opencpn.org/) Chart Downloader-compatible directory, then
-optionally restarts OpenCPN with a full chart database rebuild (`-D`).
+tells a running OpenCPN to load the changed charts in place (or, with older
+OpenCPN builds, restarts it with a full chart database rebuild, `-D`).
 
 The tool mirrors OpenCPN's Chart Downloader layout: each NOAA or US Army Corps
 catalog syncs into its own folder under `{chart_dir}/ENC/` (for example
@@ -118,8 +119,10 @@ coast_guard_districts = []       # e.g. "13" → ENC/US_CGD13
 # all_enc = true                 # at least sync ENC/US (national catalog)
 # inland = true                  # at least sync US Army Corps inland folders
 
-restart_opencpn = true
-rebuild_chart_db = true
+update_running_opencpn = true    # opencpn --remote --update_charts
+restart_opencpn = true           # fallback: quit and relaunch OpenCPN
+rebuild_chart_db = true          # pass -D when (re)starting OpenCPN
+# opencpn_path = "/Applications/OpenCPN.app/Contents/MacOS/OpenCPN"
 ```
 
 Configured states, regions, Coast Guard districts, and optional `all_enc` /
@@ -199,9 +202,38 @@ Optional flags:
 - `inland = true` — sync US Army Corps folders `US_INLAND`, `US_INLAND_BUOYS`,
   `US_INLAND_OVERLAYS`
 
-When chart downloads succeed, enc-sync runs `opencpn --remote -q` and relaunches
-OpenCPN with `-D` to rebuild the chart database (when configured). If nothing
-changed, a running OpenCPN instance is left alone.
+When chart downloads succeed, enc-sync runs
+`opencpn --remote --update_charts`. A running OpenCPN then rescans its chart
+folders and updates its chart database in place, without a restart, the same
+as *Scan Charts and Update Database* in the chart settings. If OpenCPN reports
+it is busy (already updating, still starting, or its settings dialog is open),
+enc-sync tries up to 5 times in all, 30 seconds apart. If it is still busy
+after that, enc-sync leaves it running rather than restarting it in the middle
+of that work, and the charts load at its next chart update or start. If
+nothing changed, a running OpenCPN is left alone.
+
+`--update_charts` needs an OpenCPN build that has it. With an older OpenCPN, or
+when `update_running_opencpn = false`, enc-sync falls back to
+`restart_opencpn`: it runs `opencpn --remote -q` and relaunches OpenCPN,
+with `-D` to rebuild the chart database when `rebuild_chart_db` is set. When
+OpenCPN is not running, enc-sync starts it if `restart_opencpn` is set;
+otherwise the charts load on the next start. Set `opencpn_path` to use an
+OpenCPN executable that is not on `PATH` or in `/Applications`; enc-sync checks
+that it exists before downloading anything.
+
+`chart_dir` can live in a folder synced by iCloud Drive or similar (on macOS,
+`~/Documents` often is). enc-sync extracts cell zips in memory, writes every
+file to a temporary file in the system temp directory, and only renames
+finished files into `chart_dir`, so it leaves no zips or temporary files there
+for the sync service to turn into numbered conflict copies (`US5CA1KE 2.zip`).
+At the start of each run it checks this works by renaming one small temporary
+file into `chart_dir/ENC` and removing it. If the system temp directory is on
+a different filesystem from `chart_dir`, so files cannot be renamed from it,
+enc-sync stages temporary files inside `chart_dir/ENC` instead and logs a
+warning. Avoid also running OpenCPN's Chart
+Downloader on the same folder: it writes temporary downloads and keeps cell
+zips inside `chart_dir`. With iCloud, consider marking the chart folder
+*Keep Downloaded* in Finder so charts are never offloaded while offline.
 
 ## Development
 
