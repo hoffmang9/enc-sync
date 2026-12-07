@@ -134,6 +134,8 @@ mod tests {
         let chart_file = chart_dir.join("US5CA01M/US5CA01M.000");
         assert!(chart_file.is_file());
         assert_eq!(fs::read(&chart_file).unwrap(), b"chart-data");
+        // A folder entry becomes a folder, not an empty file.
+        assert!(chart_dir.join("US5CA01M/INFO").is_dir());
     }
 
     fn entry_names(dir: &Path) -> Vec<String> {
