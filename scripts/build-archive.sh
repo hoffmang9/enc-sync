@@ -35,6 +35,12 @@ case $target in
     mkdir -p "target/$target/dist"
     lipo -create -output "target/$target/dist/enc-sync" \
       target/aarch64-apple-darwin/dist/enc-sync target/x86_64-apple-darwin/dist/enc-sync
+    # lipo leaves the combined file unsigned (only the arm64 slice keeps its
+    # linker signature). Sign it ad hoc: macOS remembers a Documents-folder
+    # grant only for a validly signed binary, and asks again on every run of
+    # an unsigned one, which blocks a scheduled run until someone answers.
+    codesign --force --sign - "target/$target/dist/enc-sync"
+    codesign --verify --strict "target/$target/dist/enc-sync"
     ;;
   *-windows-msvc)
     # Link the C runtime statically, so the .exe needs no Visual C++ runtime.

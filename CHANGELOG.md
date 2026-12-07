@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc6] - 2026-12-07
+
+### Fixed
+
+- Scheduled runs on macOS no longer stop on a privacy prompt every night. The
+  macOS binary was unsigned, because combining the Intel and Apple Silicon
+  builds into one file drops the signature, so macOS could not remember that
+  enc-sync was allowed into `~/Documents`. It asked again on each run, and a
+  cron or launchd run waited on the unanswered prompt indefinitely. The binary
+  is now signed (ad hoc), so macOS asks once per installed release. The README
+  explains the prompt under Cron.
+
 ## [1.0.0-rc5] - 2026-12-07
 
 ### Changed
