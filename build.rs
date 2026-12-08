@@ -33,14 +33,14 @@ fn main() {
 
 /// Give enc-sync.exe a version resource: its product name and version show in
 /// Explorer's Properties, and code signing through SignPath checks them.
-/// winresource fills in the product name, description and versions from
-/// Cargo.toml.
+/// winresource fills in the product name and versions from Cargo.toml.
 #[cfg(windows)]
 fn windows_version_resource() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     winresource::WindowsResource::new()
+        .set("FileDescription", "enc-sync: NOAA ENC charts for OpenCPN")
         .set("CompanyName", "Gene Hoffman")
         .set(
             "LegalCopyright",

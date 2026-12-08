@@ -87,7 +87,8 @@ package_msi() {
   "$wix/candle.exe" -nologo -arch x64 -o "$obj/" \
     -dVersion="${version%%-*}" -dDisplayVersion="$version" \
     -dBinary="$bin" -dDocs=. packaging/windows/enc-sync.wxs
-  "$wix/light.exe" -nologo -o "$out/$name.msi" "$obj/enc-sync.wixobj"
+  # -spdb: no .wixpdb debug file next to the .msi.
+  "$wix/light.exe" -nologo -spdb -o "$out/$name.msi" "$obj/enc-sync.wixobj"
   echo "$out/$name.msi"
 }
 
