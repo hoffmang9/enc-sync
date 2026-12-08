@@ -252,7 +252,11 @@ mod tests {
             if let Some(request) = found {
                 let body = fs::read_to_string(&request).unwrap();
                 if let Some(result) = result {
-                    fs::write(request.with_extension("result"), result).unwrap();
+                    // Like the plugin: write aside, then rename, so the
+                    // result never appears half-written.
+                    let tmp = request.with_extension("result.tmp");
+                    fs::write(&tmp, result).unwrap();
+                    fs::rename(&tmp, request.with_extension("result")).unwrap();
                 }
                 fs::remove_file(&request).unwrap();
                 return body;
