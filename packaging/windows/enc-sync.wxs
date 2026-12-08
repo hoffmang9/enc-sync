@@ -11,10 +11,13 @@
 
   UpgradeCode must never change: it is how a new release finds and replaces
   the old one.
+
+  Manufacturer is the name the Windows code signature validated (Azure
+  Artifact Signing), so Windows shows the same publisher in both places.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*" Name="enc-sync" Language="1033" Version="$(var.Version)"
-           Manufacturer="Gene Hoffman"
+           Manufacturer="Eugene Hoffman"
            UpgradeCode="8C8202E9-79B4-43FA-B153-41D0C8AA7CB9">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
              Platform="x64" Description="enc-sync"
