@@ -11,6 +11,9 @@
 #         MACOS_SIGN_IDENTITY is set, and then ready to notarize
 #   msi   .msi installer (Windows, WiX Toolset 3): installs into
 #         Program Files\enc-sync and adds that folder to PATH
+#   deb   .deb package (Debian, Ubuntu, Raspberry Pi OS; needs dpkg-deb):
+#         /usr/bin/enc-sync, the documents in /usr/share/doc/enc-sync, and
+#         the systemd user units in packaging/linux/
 #
 # The files are the binary, README.md, CHANGELOG.md, LICENSE and
 # enc-sync.example.toml. <version> is Cargo.toml's version (see lib.sh).
@@ -92,9 +95,45 @@ package_msi() {
   echo "$out/$name.msi"
 }
 
+package_deb() {
+  local root=target/stage/deb doc=usr/share/doc/enc-sync arch
+  case $target in
+    x86_64-*) arch=amd64 ;;
+    aarch64-*) arch=arm64 ;;
+    armv7-*) arch=armhf ;;
+    *) fail "no Debian architecture for $target" ;;
+  esac
+  rm -rf "$root"
+  mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/$doc" "$root/usr/lib/systemd/user"
+  cp "$bin" "$root/usr/bin/enc-sync"
+  cp README.md CHANGELOG.md enc-sync.example.toml "$root/$doc/"
+  cp LICENSE "$root/$doc/copyright"
+  cp packaging/linux/enc-sync.service packaging/linux/enc-sync.timer \
+    "$root/usr/lib/systemd/user/"
+  chmod -R u=rwX,go=rX "$root"
+  chmod 755 "$root/usr/bin/enc-sync"
+  # Debian sorts ~ before anything, so 1.0.0~rc8 comes before 1.0.0.
+  cat > "$root/DEBIAN/control" <<EOF
+Package: enc-sync
+Version: ${version//-/\~}-1
+Architecture: $arch
+Maintainer: Gene Hoffman <30377676+hoffmang9@users.noreply.github.com>
+Installed-Size: $(du -sk "$root/usr" | cut -f1)
+Section: utils
+Priority: optional
+Homepage: https://github.com/hoffmang9/enc-sync
+Description: download updated NOAA ENC charts for OpenCPN
+ enc-sync downloads new and updated US NOAA and US Army Corps ENC charts
+ into OpenCPN's Chart Downloader folders, then makes a running OpenCPN load
+ them. It is one static binary with no dependencies.
+EOF
+  dpkg-deb --root-owner-group -Zxz --build "$root" "$out/$name.deb" > /dev/null
+  echo "$out/$name.deb"
+}
+
 for kind in "$@"; do
   case $kind in
-    tar | zip | dmg | msi) "package_$kind" ;;
-    *) fail "unknown package kind $kind (tar, zip, dmg or msi)" ;;
+    tar | zip | dmg | msi | deb) "package_$kind" ;;
+    *) fail "unknown package kind $kind (tar, zip, dmg, msi or deb)" ;;
   esac
 done

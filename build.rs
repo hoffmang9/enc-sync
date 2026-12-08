@@ -26,29 +26,6 @@ fn main() {
     let out_path = Path::new(&out_dir).join("sources_generated.rs");
     fs::write(&out_path, generate_rust(sources.len(), &sources))
         .expect("write sources_generated.rs");
-
-    #[cfg(windows)]
-    windows_version_resource();
-}
-
-/// Give enc-sync.exe a version resource: its product name and version show in
-/// Explorer's Properties, and code signing through SignPath checks them.
-/// winresource fills in the product name and versions from Cargo.toml.
-#[cfg(windows)]
-fn windows_version_resource() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
-    winresource::WindowsResource::new()
-        .set("FileDescription", "enc-sync: NOAA ENC charts for OpenCPN")
-        .set("CompanyName", "Gene Hoffman")
-        .set(
-            "LegalCopyright",
-            "Copyright 2026 Gene Hoffman. Apache License 2.0.",
-        )
-        .set("OriginalFilename", "enc-sync.exe")
-        .compile_for("enc-sync")
-        .expect("compile the Windows version resource");
 }
 
 fn generate_rust(source_count: usize, sources: &[OpenCPNChartSourceRecord]) -> String {

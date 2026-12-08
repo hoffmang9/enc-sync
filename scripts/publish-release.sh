@@ -6,10 +6,8 @@
 # package.sh has already checked the tag against Cargo.toml and named the
 # files after it; every file in the list below must be there. The tag's
 # commit must be on main, and CHANGELOG.md must have a "## [<tag>] - <date>"
-# section. The release is titled
-# "<tag> - <date>" and its notes are that section. A version with a suffix
-# (1.0.0-rc4) is published as a pre-release. The notes end with a link to
-# the code signing policy in README.md.
+# section. The release is titled "<tag> - <date>" and its notes are that
+# section. A version with a suffix (1.0.0-rc4) is published as a pre-release.
 set -euo pipefail
 
 tag=${1:?"usage: $0 <tag> <package-dir>"}
@@ -40,7 +38,11 @@ fi
 # Every file CI makes for a release (see the build job in ci.yml).
 expected=(
   x86_64-unknown-linux-musl.tar.gz
+  x86_64-unknown-linux-musl.deb
   aarch64-unknown-linux-musl.tar.gz
+  aarch64-unknown-linux-musl.deb
+  armv7-unknown-linux-musleabihf.tar.gz
+  armv7-unknown-linux-musleabihf.deb
   universal-apple-darwin.dmg
   universal-apple-darwin.tar.gz
   x86_64-pc-windows-msvc.msi
@@ -55,9 +57,6 @@ for suffix in "${expected[@]}"; do
   fi
   files+=("$file")
 done
-
-# The SignPath Foundation asks for the code signing policy on download pages.
-notes+=$'\n\n'"Code signing policy: https://github.com/$repo#code-signing-policy"
 
 flags=(--verify-tag --title "$tag - $date" --notes "$notes")
 if [[ $tag == *-* ]]; then

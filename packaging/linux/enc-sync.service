@@ -1,0 +1,9 @@
+# Runs enc-sync once for the user, with their ~/.enc-sync/config.toml.
+# enc-sync.timer starts it every night; see README.md ("Linux").
+[Unit]
+Description=Download updated NOAA ENC charts for OpenCPN
+Documentation=https://github.com/hoffmang9/enc-sync#readme
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/enc-sync --config %h/.enc-sync/config.toml --cron

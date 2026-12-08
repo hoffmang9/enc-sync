@@ -10,8 +10,9 @@
 # The macOS binary is signed with the Developer ID identity in
 # MACOS_SIGN_IDENTITY when it is set (scripts/macos-import-certificate.sh
 # sets it in CI), with the hardened runtime and a secure timestamp, as
-# notarization requires. Otherwise it is signed ad hoc. The Windows binary is
-# signed later, by SignPath, in CI.
+# notarization requires. Otherwise it is signed ad hoc. CI signs the Windows
+# binary in a later step. armv7 (32-bit Raspberry Pi OS) is cross-compiled
+# with cargo-zigbuild, which needs Zig.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -39,6 +40,9 @@ case $target in
       codesign --force --sign - --identifier "$macos_identifier" "$bin"
     fi
     codesign --verify --strict --verbose=2 "$bin"
+    ;;
+  armv7-unknown-linux-musleabihf)
+    cargo zigbuild --locked --profile dist --target "$target"
     ;;
   *-windows-msvc)
     # Link the C runtime statically, so the .exe needs no Visual C++ runtime.

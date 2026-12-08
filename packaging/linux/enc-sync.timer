@@ -1,0 +1,16 @@
+# Starts enc-sync.service every night. NOAA publishes chart updates on
+# weekday evenings (US time). Turn it on with:
+#
+#   systemctl --user enable --now enc-sync.timer
+[Unit]
+Description=Download updated NOAA ENC charts for OpenCPN every night
+Documentation=https://github.com/hoffmang9/enc-sync#readme
+
+[Timer]
+OnCalendar=*-*-* 03:15
+# Spread the load on NOAA's servers, and catch up on a missed run at boot.
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -25,15 +25,17 @@ release candidate toward 1.0.0).
 |---|---|
 | macOS 11 or later, Intel and Apple Silicon | `enc-sync-<version>-universal-apple-darwin.dmg` |
 | Windows 10 or 11, 64-bit | `enc-sync-<version>-x86_64-pc-windows-msvc.msi` |
-| Linux x86_64 | `enc-sync-<version>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux arm64, including 64-bit Raspberry Pi OS | `enc-sync-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| Debian, Ubuntu, Raspberry Pi OS: x86_64 | `enc-sync-<version>-x86_64-unknown-linux-musl.deb` |
+| Debian, Ubuntu, Raspberry Pi OS: arm64 (64-bit Raspberry Pi OS) | `enc-sync-<version>-aarch64-unknown-linux-musl.deb` |
+| Debian, Ubuntu, Raspberry Pi OS: armhf (32-bit Raspberry Pi OS) | `enc-sync-<version>-armv7-unknown-linux-musleabihf.deb` |
+| Other Linux | the `.tar.gz` for the same platform |
 
 Each holds `enc-sync`, `enc-sync.example.toml` (see [Configure](#configure)), this
 README, `CHANGELOG.md` and `LICENSE`. For scripted installs, macOS also has a
 `.tar.gz` and Windows a portable `.zip` with the same files. The macOS and Windows
-release files are code signed once signing is turned on for them (see the
-[code signing policy](#code-signing-policy)); until then, and in earlier releases,
-they are not.
+release files are code signed once signing is turned on for them (see
+[Release signing](#release-signing)); until then, and in earlier releases, they are
+not.
 
 ### macOS
 
@@ -58,13 +60,36 @@ Command Prompt or PowerShell window opened afterwards. A newer release installs 
 an older one; uninstall from **Settings > Apps**. The portable `.zip` instead has the
 same files at its root: extract it into a folder of its own.
 
-A signed release shows *SignPath Foundation* as its publisher. For a build that is not
-signed, SmartScreen may warn the first time: click **More info**, then **Run anyway**.
+A signed release names its publisher when Windows asks to install it. For a build that
+is not signed, SmartScreen may warn the first time: click **More info**, then **Run
+anyway**.
 
 ### Linux
 
 The Linux builds are statically linked with musl, so they run on any distribution with
-no glibc version requirement. On a Raspberry Pi, use `aarch64` (64-bit Raspberry Pi OS):
+no glibc version requirement. On Debian, Ubuntu or Raspberry Pi OS, install the `.deb`
+for your machine (`dpkg --print-architecture` says which: `amd64`, `arm64` or
+`armhf`):
+
+```bash
+sudo apt install ./enc-sync-<version>-aarch64-unknown-linux-musl.deb
+```
+
+It installs `/usr/bin/enc-sync`, the documents and example config in
+`/usr/share/doc/enc-sync`, and a systemd timer that runs enc-sync every night at about
+03:15 with your `~/.enc-sync/config.toml`. After [configuring](#configure), turn the
+timer on as yourself (not root), and check on it:
+
+```bash
+systemctl --user enable --now enc-sync.timer
+systemctl --user list-timers enc-sync.timer
+journalctl --user -u enc-sync.service
+```
+
+The timer runs while you are logged in, as you are when OpenCPN runs. To run it even
+when you are not, enable lingering once: `sudo loginctl enable-linger "$USER"`.
+
+On other distributions, unpack the `.tar.gz` and install the binary:
 
 ```bash
 tar xzf enc-sync-<version>-x86_64-unknown-linux-musl.tar.gz
@@ -329,12 +354,10 @@ Bump the version in `Cargo.toml`, move the CHANGELOG's Unreleased entries under
 (`git tag 1.0.0-rc8 && git push origin 1.0.0-rc8`). The tag must match the version in
 `Cargo.toml` (no `v` prefix), and the build jobs fail at once if it does not. The
 tagged commit must be on `main`. CI runs on the tag, and if lint, tests and every build
-pass, its **Release** job publishes a GitHub Release with the six release files, using
+pass, its **Release** job publishes a GitHub Release with the ten release files, using
 [`scripts/publish-release.sh`](scripts/publish-release.sh). The release is titled
-`<version> - <date>` from the CHANGELOG heading, and its notes are that section and a
-link to the code signing policy. Versions with a suffix such as `-rc4` are published as
-pre-releases. With Windows signing on, the tag's Windows build waits up to an hour for
-the signing request to be approved in SignPath.
+`<version> - <date>` from the CHANGELOG heading, and its notes are that section.
+Versions with a suffix such as `-rc4` are published as pre-releases.
 
 ### Release signing
 
@@ -357,47 +380,28 @@ tags. It needs:
 | Secret | `APPLE_API_ISSUER_ID` | The issuer ID shown above the list of keys |
 | Variable | `MACOS_SIGNING` | `true` |
 
-**Windows** is signed through the [SignPath Foundation](https://signpath.org), on tags
-only: one signing request signs `enc-sync.exe`, the copy inside the `.msi`, and the
-`.msi`, and someone must approve it in SignPath. The SignPath project needs the
-GitHub.com trusted build system, the project slug `enc-sync`, the signing policy
-`release-signing`, and an artifact configuration with the slug `release` and the
-contents of
-[`packaging/windows/signpath-artifact-configuration.xml`](packaging/windows/signpath-artifact-configuration.xml).
-It needs:
+**Windows** signs `enc-sync.exe` before packaging, so the `.msi` and the `.zip` both
+hold the signed copy, then signs the `.msi`, with
+[Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/), on
+pushes to `main` and on tags. That build runs in the GitHub environment
+`windows-signing`, and CI logs in to Azure with OpenID Connect, so no Azure password or
+client secret is stored in GitHub. The Microsoft Entra app registration needs a
+federated credential for GitHub Actions with the entity type **Environment**,
+repository `hoffmang9/enc-sync` and environment `windows-signing` (subject
+`repo:hoffmang9/enc-sync:environment:windows-signing`), and the **Artifact Signing
+Certificate Profile Signer** role on the certificate profile. Limit the environment's
+deployment branches and tags to `main` and release tags
+(**Settings > Environments > windows-signing**). It needs:
 
 | Kind | Name | Value |
 |---|---|---|
-| Secret | `SIGNPATH_API_TOKEN` | An API token of a SignPath user with the submitter role |
-| Variable | `SIGNPATH_ORGANIZATION_ID` | The SignPath organization ID |
+| Secret | `AZURE_CLIENT_ID` | The app registration's client ID |
+| Secret | `AZURE_TENANT_ID` | The Microsoft Entra tenant ID |
+| Secret | `AZURE_SUBSCRIPTION_ID` | The Azure subscription that holds the signing account |
+| Variable | `AZURE_SIGNING_ENDPOINT` | The signing account's regional endpoint, for example `https://eus.codesigning.azure.net/` |
+| Variable | `AZURE_SIGNING_ACCOUNT` | The signing account's name |
+| Variable | `AZURE_CERTIFICATE_PROFILE` | The certificate profile's name |
 | Variable | `WINDOWS_SIGNING` | `true` |
-
-## Code signing policy
-
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org).
-
-The Windows release files (`enc-sync.exe` and the `.msi` installer) are built by
-GitHub Actions on GitHub-hosted runners, from the source in this repository at the
-release's tag, and are signed only after a person approves each release in SignPath.
-The macOS release files are signed with the maintainer's Apple Developer ID and
-notarized by Apple. Only enc-sync's own files are signed.
-
-Team roles:
-
-- Committers and reviewers: [hoffmang9](https://github.com/hoffmang9)
-- Approvers: [hoffmang9](https://github.com/hoffmang9)
-
-### Privacy policy
-
-This program will not transfer any information to other networked systems unless
-specifically requested by the user or the person installing or operating it.
-
-enc-sync connects only to the chart servers its configuration asks for: NOAA's
-`charts.noaa.gov` and, for inland charts, the US Army Corps of Engineers'
-`ienccloud.us`, to download chart catalogs and charts. Each request names enc-sync and
-its version in the `User-Agent` header, and nothing else about you or your computer is
-sent.
 
 ## License
 

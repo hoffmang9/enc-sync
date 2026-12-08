@@ -72,36 +72,46 @@ jobs:
   # and scripts/package.sh. Signing stays off until its credentials exist; to
   # turn it on, set the repository variable MACOS_SIGNING or WINDOWS_SIGNING
   # to "true" (Settings > Secrets and variables > Actions > Variables), with
-  # the secrets the steps below name. macOS signs and notarizes on pushes to
-  # main and on tags. Windows is signed through SignPath on tags only, since
-  # every signing request waits for a person to approve it.
+  # the secrets and variables the steps below name. Both sign on pushes to
+  # main and on tags, never on pull requests.
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    # A Windows tag build waits for the SignPath approval.
-    timeout-minutes: 75
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # Windows signing logs in to Azure with OpenID Connect
+    # Azure trusts this environment's OpenID Connect token, which covers main
+    # and tags alike. Only a Windows build that signs runs in it.
+    environment: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.event_name == 'push' && 'windows-signing' || '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-22.04
-            packages: tar
+            packages: tar deb
           - target: aarch64-unknown-linux-musl
             os: ubuntu-22.04-arm
-            packages: tar
+            packages: tar deb
+          # 32-bit Raspberry Pi OS. Cross-compiled with cargo-zigbuild, since
+          # ring (rustls) has C code and GitHub has no 32-bit ARM runner.
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-22.04
+            packages: tar deb
+            zig: true
           - target: universal-apple-darwin
             os: macos-15
             rust-targets: aarch64-apple-darwin, x86_64-apple-darwin
             packages: dmg tar
           - target: x86_64-pc-windows-msvc
             os: windows-2022
-            packages: msi  # the zip is made after signing
+            packages: msi zip
     env:
       TARGET: ${{ matrix.target }}
       COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       MACOS_SIGNING: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && github.event_name == 'push' }}
-      WINDOWS_SIGNING: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.ref_type == 'tag' }}
+      WINDOWS_SIGNING: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.event_name == 'push' }}
     defaults:
       run:
         shell: bash
@@ -125,6 +135,15 @@ jobs:
         if: endsWith(matrix.target, '-linux-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      - name: Install Zig
+        if: matrix.zig
+        run: pip3 install --user ziglang
+
+      - uses: taiki-e/install-action@v2
+        if: matrix.zig
+        with:
+          tool: cargo-zigbuild
+
       - name: Import the Developer ID certificate
         if: env.MACOS_SIGNING == 'true'
         env:
@@ -134,6 +153,39 @@ jobs:
 
       - name: Build
         run: ./scripts/build-binary.sh "$TARGET"
+
+      # Windows: sign enc-sync.exe before packaging, so the .msi and the .zip
+      # both hold the signed copy; then sign the .msi itself.
+
+      - name: Log in to Azure
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign enc-sync.exe
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\target\x86_64-pc-windows-msvc\dist\enc-sync.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
 
       - name: Package
         run: ./scripts/package.sh "$TARGET" ${{ matrix.packages }}
@@ -146,46 +198,32 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: ./scripts/notarize-macos.sh target/packages/*.dmg
 
-      - name: Gather the files to sign
+      - name: Sign the .msi
         if: env.WINDOWS_SIGNING == 'true'
-        run: ./scripts/windows-signing.sh gather "$TARGET"
-
-      # SignPath takes the files from a GitHub artifact.
-      - name: Upload the files to sign
-        id: unsigned
-        if: env.WINDOWS_SIGNING == 'true'
-        uses: actions/upload-artifact@v7
+        uses: azure/artifact-signing-action@v2
         with:
-          name: unsigned-${{ matrix.target }}
-          path: target/unsigned/
-          if-no-files-found: error
-          retention-days: 1
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files-folder: ${{ github.workspace }}\target\packages
+          files-folder-filter: msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
 
-      # One request signs enc-sync.exe, the copy inside the .msi, and the .msi
-      # (packaging/windows/signpath-artifact-configuration.xml).
-      - name: Sign with SignPath
+      - name: Check the Windows signatures
         if: env.WINDOWS_SIGNING == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: enc-sync
-          signing-policy-slug: release-signing
-          artifact-configuration-slug: release
-          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: target/signed
-          parameters: |
-            version: ${{ toJSON(github.ref_name) }}
-
-      - name: Use the signed files
-        if: env.WINDOWS_SIGNING == 'true'
-        run: ./scripts/windows-signing.sh use-signed "$TARGET"
-
-      - name: Package the portable zip
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: ./scripts/package.sh "$TARGET" zip
+        run: ./scripts/check-windows-signature.sh target/x86_64-pc-windows-msvc/dist/enc-sync.exe target/packages/*.msi
 
       - uses: actions/upload-artifact@v7
         with:
