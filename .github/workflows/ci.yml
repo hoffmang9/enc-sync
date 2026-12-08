@@ -1,6 +1,6 @@
 name: CI
 
-# Pull requests and main: lint, test, and build the release archives.
+# Pull requests and main: lint, test, and build the release files.
 # Tags (bare semver, e.g. 1.0.0-rc5): the same, then publish a GitHub Release.
 
 on:
@@ -68,23 +68,53 @@ jobs:
           RUSTFLAGS: -W rust-2024-compatibility
         run: cargo test --locked --features test-helpers
 
+  # Builds every release file in target/packages/, with scripts/build-binary.sh
+  # and scripts/package.sh. Signing stays off until its credentials exist; to
+  # turn it on, set the repository variable MACOS_SIGNING or WINDOWS_SIGNING
+  # to "true" (Settings > Secrets and variables > Actions > Variables), with
+  # the secrets and variables the steps below name. Both sign on pushes to
+  # main and on tags, never on pull requests.
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # Windows signing logs in to Azure with OpenID Connect
+    # Azure trusts this environment's OpenID Connect token, which covers main
+    # and tags alike. Only a Windows build that signs runs in it.
+    environment: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.event_name == 'push' && 'windows-signing' || '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-22.04
+            packages: tar deb
           - target: aarch64-unknown-linux-musl
             os: ubuntu-22.04-arm
+            packages: tar deb
+          # 32-bit Raspberry Pi OS. Cross-compiled with cargo-zigbuild, since
+          # ring (rustls) has C code and GitHub has no 32-bit ARM runner.
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-22.04
+            packages: tar deb
+            zig: true
           - target: universal-apple-darwin
             os: macos-15
             rust-targets: aarch64-apple-darwin, x86_64-apple-darwin
+            packages: dmg tar
           - target: x86_64-pc-windows-msvc
             os: windows-2022
+            packages: msi zip
+    env:
+      TARGET: ${{ matrix.target }}
+      COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      MACOS_SIGNING: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && github.event_name == 'push' }}
+      WINDOWS_SIGNING: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.event_name == 'push' }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v6
         with:
@@ -105,18 +135,100 @@ jobs:
         if: endsWith(matrix.target, '-linux-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build archive
-        id: archive
-        shell: bash
+      - name: Install Zig
+        if: matrix.zig
+        run: pip3 install --user ziglang
+
+      - uses: taiki-e/install-action@v2
+        if: matrix.zig
+        with:
+          tool: cargo-zigbuild
+
+      - name: Import the Developer ID certificate
+        if: env.MACOS_SIGNING == 'true'
         env:
-          TARGET: ${{ matrix.target }}
-          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: ./scripts/build-archive.sh "$TARGET"
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: ./scripts/macos-import-certificate.sh
+
+      - name: Build
+        run: ./scripts/build-binary.sh "$TARGET"
+
+      # Windows: sign enc-sync.exe before packaging, so the .msi and the .zip
+      # both hold the signed copy; then sign the .msi itself.
+
+      - name: Log in to Azure
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign enc-sync.exe
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\target\x86_64-pc-windows-msvc\dist\enc-sync.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Package
+        run: ./scripts/package.sh "$TARGET" ${{ matrix.packages }}
+
+      - name: Notarize
+        if: env.MACOS_SIGNING == 'true'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: ./scripts/notarize-macos.sh target/packages/*.dmg
+
+      - name: Sign the .msi
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files-folder: ${{ github.workspace }}\target\packages
+          files-folder-filter: msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Check the Windows signatures
+        if: env.WINDOWS_SIGNING == 'true'
+        run: ./scripts/check-windows-signature.sh target/x86_64-pc-windows-msvc/dist/enc-sync.exe target/packages/*.msi
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.archive.outputs.name }}
-          path: ${{ steps.archive.outputs.path }}
+          name: packages-${{ matrix.target }}
+          path: target/packages/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -136,10 +248,11 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          path: archives
+          pattern: packages-*
+          path: packages
           merge-multiple: true
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./scripts/publish-release.sh "$GITHUB_REF_NAME" archives
+        run: ./scripts/publish-release.sh "$GITHUB_REF_NAME" packages

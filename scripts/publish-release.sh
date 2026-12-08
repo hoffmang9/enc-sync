@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Publish the GitHub Release for a tag, with the archives in a directory.
+# Publish the GitHub Release for a tag, with the files CI built in a directory.
 #
-#   scripts/publish-release.sh <tag> <archive-dir>
+#   scripts/publish-release.sh <tag> <package-dir>
 #
-# build-archive.sh has already checked the tag against Cargo.toml and named
-# the archives after it. The tag's commit must be on main, and CHANGELOG.md
-# must have a "## [<tag>] - <date>" section. The release is titled
-# "<tag> - <date>" and its notes are that section. A version with a suffix
-# (1.0.0-rc4) is published as a pre-release.
+# package.sh has already checked the tag against Cargo.toml and named the
+# files after it; every file in the list below must be there. The tag's
+# commit must be on main, and CHANGELOG.md must have a "## [<tag>] - <date>"
+# section. The release is titled "<tag> - <date>" and its notes are that
+# section. A version with a suffix (1.0.0-rc4) is published as a pre-release.
 set -euo pipefail
 
-tag=${1:?"usage: $0 <tag> <archive-dir>"}
-dir=${2:?"usage: $0 <tag> <archive-dir>"}
+tag=${1:?"usage: $0 <tag> <package-dir>"}
+dir=${2:?"usage: $0 <tag> <package-dir>"}
 
 repo=${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}
 commit=${GITHUB_SHA:-$(git rev-parse "$tag^{commit}")}
@@ -35,15 +35,32 @@ if [[ -z $notes ]]; then
   exit 1
 fi
 
-archives=("$dir"/enc-sync-"$tag"-*)
-if [[ ! -e ${archives[0]} ]]; then
-  echo "no enc-sync-$tag-* archives in $dir" >&2
-  exit 1
-fi
+# Every file CI makes for a release (see the build job in ci.yml).
+expected=(
+  x86_64-unknown-linux-musl.tar.gz
+  x86_64-unknown-linux-musl.deb
+  aarch64-unknown-linux-musl.tar.gz
+  aarch64-unknown-linux-musl.deb
+  armv7-unknown-linux-musleabihf.tar.gz
+  armv7-unknown-linux-musleabihf.deb
+  universal-apple-darwin.dmg
+  universal-apple-darwin.tar.gz
+  x86_64-pc-windows-msvc.msi
+  x86_64-pc-windows-msvc.zip
+)
+files=()
+for suffix in "${expected[@]}"; do
+  file=$dir/enc-sync-$tag-$suffix
+  if [[ ! -f $file ]]; then
+    echo "missing $file" >&2
+    exit 1
+  fi
+  files+=("$file")
+done
 
 flags=(--verify-tag --title "$tag - $date" --notes "$notes")
 if [[ $tag == *-* ]]; then
   flags+=(--prerelease)
 fi
 
-gh release create "$tag" "${flags[@]}" "${archives[@]}"
+gh release create "$tag" "${flags[@]}" "${files[@]}"

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A macOS `.dmg` and a Windows `.msi` installer. The installer puts enc-sync
+  in `Program Files\enc-sync` and adds it to `PATH`. The `.tar.gz` and `.zip`
+  archives stay, for scripted installs, and every package now includes
+  `enc-sync.example.toml`.
+- `.deb` packages for Debian, Ubuntu and Raspberry Pi OS (amd64, arm64 and
+  armhf), with a systemd user timer that runs enc-sync every night.
+- A build for 32-bit ARM Linux (`armv7-unknown-linux-musleabihf`), for 32-bit
+  Raspberry Pi OS.
+- Release signing, off until its credentials are set up: macOS files signed
+  with a Developer ID and notarized by Apple, and Windows files signed with
+  Azure Artifact Signing. See "Release signing" in the README.
+
+### Changed
+
+- CI builds with `scripts/build-binary.sh` and `scripts/package.sh` instead of
+  `scripts/build-archive.sh`, and a release fails unless all ten release files
+  were built.
+
 ## [1.0.0-rc8] - 2026-12-07
 
 ### Changed
