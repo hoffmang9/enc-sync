@@ -85,6 +85,10 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 /// - `started` or `queued`: [`RemoteUpdate::Started`]; OpenCPN loads the
 ///   charts.
 /// - `failed`: [`RemoteUpdate::Failed`] with the plugin's message.
+/// - The request is gone with no result: [`RemoteUpdate::Failed`] at once.
+///   The plugin always writes the result before deleting the request, so
+///   this means it could not write one (a full disk, say) and no answer is
+///   coming; its reason is in OpenCPN's log.
 /// - No answer in time: [`RemoteUpdate::Busy`]. The plugin holds requests
 ///   while OpenCPN cannot update (its settings dialog is open, say), and the
 ///   request is left in place so it still runs later.
@@ -112,10 +116,20 @@ pub(super) fn request_reload(plugin: &Plugin, timeout: Duration, poll: Duration)
     let result = requests.join(format!("{id}.result"));
     let deadline = Instant::now() + timeout;
     loop {
-        // The plugin writes the result before deleting the request.
-        if let Ok(text) = fs::read_to_string(&result) {
-            let _ = fs::remove_file(&result);
-            return classify(&text);
+        if let Some(outcome) = take_result(&result) {
+            return outcome;
+        }
+        // The plugin writes the result before deleting the request, so a
+        // request gone with no result was removed unanswered. Look for the
+        // result once more: it may have landed between the two checks.
+        if matches!(request.try_exists(), Ok(false)) {
+            return take_result(&result).unwrap_or_else(|| {
+                RemoteUpdate::Failed(
+                    "chart_reload plugin removed the request without answering; \
+                     see OpenCPN's log"
+                        .to_string(),
+                )
+            });
         }
         if Instant::now() >= deadline {
             log::warn!(
@@ -127,6 +141,13 @@ pub(super) fn request_reload(plugin: &Plugin, timeout: Duration, poll: Duration)
         }
         thread::sleep(poll);
     }
+}
+
+/// The outcome in `result`, deleting the file, if the plugin has written it.
+fn take_result(result: &Path) -> Option<RemoteUpdate> {
+    let text = fs::read_to_string(result).ok()?;
+    let _ = fs::remove_file(result);
+    Some(classify(&text))
 }
 
 /// Map a result file to an outcome.
@@ -218,8 +239,9 @@ mod tests {
     }
 
     /// Answer the first request that appears with `result`, as the plugin
-    /// does: write the result, then delete the request.
-    fn answer_once(requests: PathBuf, result: &'static str) -> thread::JoinHandle<String> {
+    /// does: write the result, then delete the request. With no `result`,
+    /// delete it unanswered, as the plugin does when it cannot write one.
+    fn answer_once(requests: PathBuf, result: Option<&'static str>) -> thread::JoinHandle<String> {
         thread::spawn(move || loop {
             let found = fs::read_dir(&requests).ok().and_then(|entries| {
                 entries
@@ -229,7 +251,9 @@ mod tests {
             });
             if let Some(request) = found {
                 let body = fs::read_to_string(&request).unwrap();
-                fs::write(request.with_extension("result"), result).unwrap();
+                if let Some(result) = result {
+                    fs::write(request.with_extension("result"), result).unwrap();
+                }
                 fs::remove_file(&request).unwrap();
                 return body;
             }
@@ -243,7 +267,7 @@ mod tests {
         let plugin = plugin_in(&data);
         let requests = plugin.dir.join("requests");
         fs::create_dir_all(&requests).unwrap();
-        let answerer = answer_once(requests.clone(), "status=started\n");
+        let answerer = answer_once(requests.clone(), Some("status=started\n"));
         let outcome = request_reload(&plugin, Duration::from_secs(10), Duration::from_millis(10));
         assert_eq!(outcome, RemoteUpdate::Started);
         assert!(answerer.join().unwrap().starts_with("from=enc-sync "));
@@ -259,12 +283,40 @@ mod tests {
         let data = tempfile::TempDir::new().unwrap();
         let plugin = plugin_in(&data);
         fs::create_dir_all(plugin.dir.join("requests")).unwrap();
-        let answerer = answer_once(plugin.dir.join("requests"), "status=failed\nmessage=busy\n");
+        let answerer = answer_once(
+            plugin.dir.join("requests"),
+            Some("status=failed\nmessage=busy\n"),
+        );
         let outcome = request_reload(&plugin, Duration::from_secs(10), Duration::from_millis(10));
         answerer.join().unwrap();
         assert_eq!(
             outcome,
             RemoteUpdate::Failed("chart_reload plugin: busy".to_string())
+        );
+    }
+
+    #[test]
+    fn a_request_removed_unanswered_fails_at_once() {
+        let data = tempfile::TempDir::new().unwrap();
+        let plugin = plugin_in(&data);
+        let requests = plugin.dir.join("requests");
+        fs::create_dir_all(&requests).unwrap();
+        let answerer = answer_once(requests.clone(), None);
+        let started = Instant::now();
+        let outcome = request_reload(&plugin, Duration::from_secs(60), Duration::from_millis(10));
+        answerer.join().unwrap();
+        assert!(
+            matches!(&outcome, RemoteUpdate::Failed(message) if message.contains("without answering")),
+            "{outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "waited for the timeout"
+        );
+        assert_eq!(
+            fs::read_dir(&requests).unwrap().count(),
+            0,
+            "files left behind"
         );
     }
 

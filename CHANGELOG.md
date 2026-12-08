@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- When the chart_reload_pi plugin removes a request without writing an
+  answer (it could not write one, for example on a full disk), enc-sync now
+  treats that as a failure at once, as the plugin's protocol now describes,
+  instead of waiting out its timeout and reporting OpenCPN busy. With
+  `restart_opencpn` set, it then restarts OpenCPN so the charts load.
+
 ## [1.0.0-rc7] - 2026-12-07
 
 ### Added
