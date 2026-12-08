@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A copy of the SignPath artifact configuration for enc-sync's Windows
+  release files, kept here for review. SignPath uses the copy stored in the
+  SignPath project, so change both together.
+
+  CI uploads one GitHub artifact (a zip) holding the unsigned enc-sync.exe
+  and the .msi that contains another copy of it. One signing request, so one
+  approval per release, signs:
+    - enc-sync.exe, for the portable .zip;
+    - enc-sync.exe inside the .msi, and then the .msi itself.
+  Each enc-sync.exe must carry the product name and version (build.rs sets
+  them), as the SignPath Foundation requires.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="enc-sync.exe" product-name="enc-sync" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <msi-file path="enc-sync-*-x86_64-pc-windows-msvc.msi" subject="enc-sync">
+      <pe-file-set product-name="enc-sync" product-version="${version}">
+        <include path="**/enc-sync.exe" />
+        <for-each>
+          <authenticode-sign />
+        </for-each>
+      </pe-file-set>
+      <authenticode-sign />
+    </msi-file>
+  </zip-file>
+</artifact-configuration>

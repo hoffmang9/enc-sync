@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The enc-sync Windows installer, for WiX Toolset 3 (scripts/package.sh msi).
+  Installs enc-sync.exe and its documents into Program Files\enc-sync, for all
+  users, and adds that folder to the system PATH so `enc-sync` runs from any
+  Command Prompt or PowerShell. Uninstalling removes both.
+
+  Variables (candle -d): Version (numbers only, e.g. 1.0.0), DisplayVersion
+  (e.g. 1.0.0-rc8), Binary (path of enc-sync.exe), Docs (folder holding
+  README.md, CHANGELOG.md, LICENSE and enc-sync.example.toml).
+
+  UpgradeCode must never change: it is how a new release finds and replaces
+  the old one.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="enc-sync" Language="1033" Version="$(var.Version)"
+           Manufacturer="Gene Hoffman"
+           UpgradeCode="8C8202E9-79B4-43FA-B153-41D0C8AA7CB9">
+    <!-- Description is the MSI's Subject, which SignPath checks. -->
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Platform="x64" Description="enc-sync"
+             Comments="enc-sync $(var.DisplayVersion): NOAA ENC charts for OpenCPN" />
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of enc-sync is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/hoffmang9/enc-sync" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/hoffmang9/enc-sync#readme" />
+    <Property Id="ARPCOMMENTS" Value="Version $(var.DisplayVersion)" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="enc-sync" />
+      </Directory>
+    </Directory>
+
+    <ComponentGroup Id="EncSync" Directory="INSTALLFOLDER">
+      <Component Id="Binary" Guid="*" Win64="yes">
+        <File Id="EncSyncExe" Source="$(var.Binary)" Name="enc-sync.exe" KeyPath="yes" />
+        <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Action="set"
+                     Part="last" System="yes" Permanent="no" />
+      </Component>
+      <Component Id="Readme" Guid="*" Win64="yes">
+        <File Source="$(var.Docs)\README.md" KeyPath="yes" />
+      </Component>
+      <Component Id="Changelog" Guid="*" Win64="yes">
+        <File Source="$(var.Docs)\CHANGELOG.md" KeyPath="yes" />
+      </Component>
+      <Component Id="License" Guid="*" Win64="yes">
+        <File Source="$(var.Docs)\LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="ExampleConfig" Guid="*" Win64="yes">
+        <File Source="$(var.Docs)\enc-sync.example.toml" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="enc-sync" Level="1">
+      <ComponentGroupRef Id="EncSync" />
+    </Feature>
+  </Product>
+</Wix>

@@ -16,82 +16,60 @@ NOAA publishes ENC updates **every weekday evening** (Monday–Friday).
 
 ## Download and install
 
-### Prebuilt releases
+Download the file for your platform from the
+[Releases](https://github.com/hoffmang9/enc-sync/releases) page. `<version>` is the
+release, for example `1.0.0-rc8`; the current release line is **1.0.0-rc8** (eighth
+release candidate toward 1.0.0).
 
-Tagged releases on GitHub include static Linux binaries (x86_64 and aarch64 musl, including
-Raspberry Pi), a
-macOS universal binary (Intel + Apple Silicon), and a Windows `.exe`. Download the
-archive for your platform from the
-[Releases](https://github.com/hoffmang9/enc-sync/releases) page.
+| Platform | File |
+|---|---|
+| macOS 11 or later, Intel and Apple Silicon | `enc-sync-<version>-universal-apple-darwin.dmg` |
+| Windows 10 or 11, 64-bit | `enc-sync-<version>-x86_64-pc-windows-msvc.msi` |
+| Linux x86_64 | `enc-sync-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64, including 64-bit Raspberry Pi OS | `enc-sync-<version>-aarch64-unknown-linux-musl.tar.gz` |
 
-Archives are named `enc-sync-<version>-<platform>.tar.gz` (or `.zip` on Windows). The
-current release line is **1.0.0-rc8** (eighth release candidate toward 1.0.0). After
-extracting a `.tar.gz`, the binary is one directory deep, in a folder named for the
-platform without the version (for example
-`enc-sync-x86_64-unknown-linux-musl/enc-sync`). Each archive also includes this
-`README.md` for install and usage notes, `CHANGELOG.md` and `LICENSE`.
+Each holds `enc-sync`, `enc-sync.example.toml` (see [Configure](#configure)), this
+README, `CHANGELOG.md` and `LICENSE`. For scripted installs, macOS also has a
+`.tar.gz` and Windows a portable `.zip` with the same files. The macOS and Windows
+release files are code signed once signing is turned on for them (see the
+[code signing policy](#code-signing-policy)); until then, and in earlier releases,
+they are not.
 
-Replace `<version>` below with the release you downloaded (for example `1.0.0-rc8`). It
-appears only in the archive name.
+### macOS
 
-### Linux (x86_64 and Raspberry Pi aarch64)
+Open the `.dmg`, then copy `enc-sync` into a folder on your `PATH`, in Terminal:
 
-These builds are statically linked with musl.
+```bash
+sudo mkdir -p /usr/local/bin
+sudo cp /Volumes/enc-sync/enc-sync /usr/local/bin/
+```
 
-**x86_64 (typical PC / server):**
+and eject the disk image. A signed release is also notarized by Apple, so it runs
+without a Gatekeeper warning. For a build that is not signed (a pull request preview,
+or a release from before signing was turned on), macOS may refuse to run it the first
+time; allow it once with `xattr -d com.apple.quarantine /usr/local/bin/enc-sync`, or by
+Control-clicking it in Finder and choosing **Open**.
+
+### Windows
+
+Run the `.msi`. It installs `enc-sync.exe` and its documents into
+`C:\Program Files\enc-sync` and adds that folder to `PATH`, so `enc-sync` runs from any
+Command Prompt or PowerShell window opened afterwards. A newer release installs over
+an older one; uninstall from **Settings > Apps**. The portable `.zip` instead has the
+same files at its root: extract it into a folder of its own.
+
+A signed release shows *SignPath Foundation* as its publisher. For a build that is not
+signed, SmartScreen may warn the first time: click **More info**, then **Run anyway**.
+
+### Linux
+
+The Linux builds are statically linked with musl, so they run on any distribution with
+no glibc version requirement. On a Raspberry Pi, use `aarch64` (64-bit Raspberry Pi OS):
 
 ```bash
 tar xzf enc-sync-<version>-x86_64-unknown-linux-musl.tar.gz
 sudo install -m 755 enc-sync-x86_64-unknown-linux-musl/enc-sync /usr/local/bin/enc-sync
 ```
-
-**aarch64 (Raspberry Pi 64-bit):**
-
-```bash
-tar xzf enc-sync-<version>-aarch64-unknown-linux-musl.tar.gz
-sudo install -m 755 enc-sync-aarch64-unknown-linux-musl/enc-sync /usr/local/bin/enc-sync
-```
-
-No glibc version requirements — install to `/usr/local/bin` and run.
-
-### macOS (Intel and Apple Silicon)
-
-The macOS archive contains a universal binary (`x86_64` + `arm64`):
-
-```bash
-tar xzf enc-sync-<version>-universal-apple-darwin.tar.gz
-install -m 755 enc-sync-universal-apple-darwin/enc-sync /usr/local/bin/enc-sync
-```
-
-#### Gatekeeper (unsigned binary)
-
-macOS Gatekeeper may block an unsigned download on first launch. Use **one** of these once
-after extracting:
-
-**Terminal (recommended):**
-
-```bash
-xattr -d com.apple.quarantine enc-sync-universal-apple-darwin/enc-sync
-```
-
-**Finder:**
-
-1. Control-click (or right-click) `enc-sync`
-2. Choose **Open**
-3. Click **Open** in the dialog
-
-After that, run `enc-sync` normally from the terminal.
-
-### Windows
-
-Extract the `.zip` and run `enc-sync.exe` from Command Prompt or PowerShell. The archive
-has no top-level folder: `enc-sync.exe`, this README, `CHANGELOG.md` and `LICENSE` are at
-its root, so extract it into a folder of its own.
-
-#### SmartScreen (unsigned executable)
-
-Windows SmartScreen may warn on first run because the binary is not code-signed. Click
-**More info**, then **Run anyway**. This is a one-time prompt for that download.
 
 ## Configure
 
@@ -217,9 +195,10 @@ changed and the run exits quietly.
 On macOS, if `chart_dir` is in `~/Documents` (or Desktop or Downloads), the first run
 of a newly installed `enc-sync` from cron or launchd makes macOS ask whether it may
 access that folder. The run waits until someone clicks **Allow** on the Mac's screen,
-and macOS then remembers the answer for that binary. Each new release is a different
-binary and asks once again, so run it by hand (or `launchctl kickstart` the job) right
-after installing, while someone is at the Mac.
+so run it once by hand (or `launchctl kickstart` the job) right after installing, while
+someone is at the Mac. macOS remembers the answer for releases signed with the same
+Developer ID, so later signed releases do not ask again. A build that is not signed
+that way (signed ad hoc) asks once more for every new release.
 
 ## OpenCPN integration
 
@@ -333,15 +312,15 @@ cargo install --path .
 
 ### Pull request preview binaries
 
-Every [CI](.github/workflows/ci.yml) run builds the four release archives in its
-**Build** jobs, with [`scripts/build-archive.sh`](scripts/build-archive.sh). To try a
-pull request's build, open its CI run under **Actions** and download the archive for
-your platform from **Artifacts**. Each artifact is named after the archive it holds,
-`enc-sync-<version>-dev.<commit>-<platform>.tar.gz` (`.zip` on Windows), where
-`<version>` is the one in `Cargo.toml` and `<commit>` is the pull request's commit, for
-example `enc-sync-1.0.0-rc4-dev.0a6d59a-x86_64-unknown-linux-musl.tar.gz`. GitHub
-downloads each artifact wrapped in a `.zip`, so unzip it once to get the archive.
-Artifacts are kept for 14 days.
+Every [CI](.github/workflows/ci.yml) run builds the release files in its **Build**
+jobs, with [`scripts/build-binary.sh`](scripts/build-binary.sh) and
+[`scripts/package.sh`](scripts/package.sh). To try a pull request's build, open its CI
+run under **Actions** and download `packages-<platform>` from **Artifacts**; GitHub
+wraps it in a `.zip`. Inside are that platform's files, named
+`enc-sync-<version>-dev.<commit>-<platform>.<ext>`, where `<version>` is the one in
+`Cargo.toml` and `<commit>` is the pull request's commit, for example
+`enc-sync-1.0.0-rc4-dev.0a6d59a-x86_64-unknown-linux-musl.tar.gz`. Pull request builds
+are not signed. Artifacts are kept for 14 days.
 
 ### Cutting a release
 
@@ -350,10 +329,75 @@ Bump the version in `Cargo.toml`, move the CHANGELOG's Unreleased entries under
 (`git tag 1.0.0-rc8 && git push origin 1.0.0-rc8`). The tag must match the version in
 `Cargo.toml` (no `v` prefix), and the build jobs fail at once if it does not. The
 tagged commit must be on `main`. CI runs on the tag, and if lint, tests and every build
-pass, its **Release** job publishes a GitHub Release with the four archives, using
+pass, its **Release** job publishes a GitHub Release with the six release files, using
 [`scripts/publish-release.sh`](scripts/publish-release.sh). The release is titled
-`<version> - <date>` from the CHANGELOG heading, and its notes are that section.
-Versions with a suffix such as `-rc4` are published as pre-releases.
+`<version> - <date>` from the CHANGELOG heading, and its notes are that section and a
+link to the code signing policy. Versions with a suffix such as `-rc4` are published as
+pre-releases. With Windows signing on, the tag's Windows build waits up to an hour for
+the signing request to be approved in SignPath.
+
+### Release signing
+
+Signing is off until its credentials are in the repository's settings (**Settings >
+Secrets and variables > Actions**). Each platform is turned on by a variable, and while
+it is off CI builds the same files unsigned (macOS binaries are signed ad hoc).
+
+**macOS** signs the binary and the `.dmg` with a Developer ID Application certificate,
+then notarizes the `.dmg` with Apple and staples the ticket to it
+([`scripts/macos-import-certificate.sh`](scripts/macos-import-certificate.sh),
+[`scripts/notarize-macos.sh`](scripts/notarize-macos.sh)), on pushes to `main` and on
+tags. It needs:
+
+| Kind | Name | Value |
+|---|---|---|
+| Secret | `MACOS_CERTIFICATE_P12_BASE64` | The certificate and its private key, exported from Keychain Access as a `.p12`, base64-encoded (`base64 -i cert.p12`) |
+| Secret | `MACOS_CERTIFICATE_PASSWORD` | The `.p12`'s password |
+| Secret | `APPLE_API_KEY` | The contents of an App Store Connect API key's `AuthKey_<id>.p8` (a team key with the Developer role) |
+| Secret | `APPLE_API_KEY_ID` | That key's ID |
+| Secret | `APPLE_API_ISSUER_ID` | The issuer ID shown above the list of keys |
+| Variable | `MACOS_SIGNING` | `true` |
+
+**Windows** is signed through the [SignPath Foundation](https://signpath.org), on tags
+only: one signing request signs `enc-sync.exe`, the copy inside the `.msi`, and the
+`.msi`, and someone must approve it in SignPath. The SignPath project needs the
+GitHub.com trusted build system, the project slug `enc-sync`, the signing policy
+`release-signing`, and an artifact configuration with the slug `release` and the
+contents of
+[`packaging/windows/signpath-artifact-configuration.xml`](packaging/windows/signpath-artifact-configuration.xml).
+It needs:
+
+| Kind | Name | Value |
+|---|---|---|
+| Secret | `SIGNPATH_API_TOKEN` | An API token of a SignPath user with the submitter role |
+| Variable | `SIGNPATH_ORGANIZATION_ID` | The SignPath organization ID |
+| Variable | `WINDOWS_SIGNING` | `true` |
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+The Windows release files (`enc-sync.exe` and the `.msi` installer) are built by
+GitHub Actions on GitHub-hosted runners, from the source in this repository at the
+release's tag, and are signed only after a person approves each release in SignPath.
+The macOS release files are signed with the maintainer's Apple Developer ID and
+notarized by Apple. Only enc-sync's own files are signed.
+
+Team roles:
+
+- Committers and reviewers: [hoffmang9](https://github.com/hoffmang9)
+- Approvers: [hoffmang9](https://github.com/hoffmang9)
+
+### Privacy policy
+
+This program will not transfer any information to other networked systems unless
+specifically requested by the user or the person installing or operating it.
+
+enc-sync connects only to the chart servers its configuration asks for: NOAA's
+`charts.noaa.gov` and, for inland charts, the US Army Corps of Engineers'
+`ienccloud.us`, to download chart catalogs and charts. Each request names enc-sync and
+its version in the `User-Agent` header, and nothing else about you or your computer is
+sent.
 
 ## License
 

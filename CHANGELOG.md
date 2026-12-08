@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A macOS `.dmg` and a Windows `.msi` installer. The installer puts enc-sync
+  in `Program Files\enc-sync` and adds it to `PATH`. The `.tar.gz` and `.zip`
+  archives stay, for scripted installs, and every package now includes
+  `enc-sync.example.toml`.
+- Release signing, off until its credentials are set up: macOS files signed
+  with a Developer ID and notarized by Apple, and Windows files signed through
+  the SignPath Foundation. See "Release signing" and "Code signing policy" in
+  the README.
+- `enc-sync.exe` carries a version resource (product name and version).
+
+### Changed
+
+- CI builds with `scripts/build-binary.sh` and `scripts/package.sh` instead of
+  `scripts/build-archive.sh`, and a release fails unless all six release files
+  were built.
+
 ## [1.0.0-rc8] - 2026-12-07
 
 ### Changed

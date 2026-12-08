@@ -1,6 +1,6 @@
 name: CI
 
-# Pull requests and main: lint, test, and build the release archives.
+# Pull requests and main: lint, test, and build the release files.
 # Tags (bare semver, e.g. 1.0.0-rc5): the same, then publish a GitHub Release.
 
 on:
@@ -68,23 +68,43 @@ jobs:
           RUSTFLAGS: -W rust-2024-compatibility
         run: cargo test --locked --features test-helpers
 
+  # Builds every release file in target/packages/, with scripts/build-binary.sh
+  # and scripts/package.sh. Signing stays off until its credentials exist; to
+  # turn it on, set the repository variable MACOS_SIGNING or WINDOWS_SIGNING
+  # to "true" (Settings > Secrets and variables > Actions > Variables), with
+  # the secrets the steps below name. macOS signs and notarizes on pushes to
+  # main and on tags. Windows is signed through SignPath on tags only, since
+  # every signing request waits for a person to approve it.
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # A Windows tag build waits for the SignPath approval.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-22.04
+            packages: tar
           - target: aarch64-unknown-linux-musl
             os: ubuntu-22.04-arm
+            packages: tar
           - target: universal-apple-darwin
             os: macos-15
             rust-targets: aarch64-apple-darwin, x86_64-apple-darwin
+            packages: dmg tar
           - target: x86_64-pc-windows-msvc
             os: windows-2022
+            packages: msi  # the zip is made after signing
+    env:
+      TARGET: ${{ matrix.target }}
+      COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      MACOS_SIGNING: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && github.event_name == 'push' }}
+      WINDOWS_SIGNING: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.ref_type == 'tag' }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v6
         with:
@@ -105,18 +125,72 @@ jobs:
         if: endsWith(matrix.target, '-linux-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build archive
-        id: archive
-        shell: bash
+      - name: Import the Developer ID certificate
+        if: env.MACOS_SIGNING == 'true'
         env:
-          TARGET: ${{ matrix.target }}
-          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: ./scripts/build-archive.sh "$TARGET"
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: ./scripts/macos-import-certificate.sh
+
+      - name: Build
+        run: ./scripts/build-binary.sh "$TARGET"
+
+      - name: Package
+        run: ./scripts/package.sh "$TARGET" ${{ matrix.packages }}
+
+      - name: Notarize
+        if: env.MACOS_SIGNING == 'true'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: ./scripts/notarize-macos.sh target/packages/*.dmg
+
+      - name: Gather the files to sign
+        if: env.WINDOWS_SIGNING == 'true'
+        run: ./scripts/windows-signing.sh gather "$TARGET"
+
+      # SignPath takes the files from a GitHub artifact.
+      - name: Upload the files to sign
+        id: unsigned
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: target/unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+      # One request signs enc-sync.exe, the copy inside the .msi, and the .msi
+      # (packaging/windows/signpath-artifact-configuration.xml).
+      - name: Sign with SignPath
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: enc-sync
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: release
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: target/signed
+          parameters: |
+            version: ${{ toJSON(github.ref_name) }}
+
+      - name: Use the signed files
+        if: env.WINDOWS_SIGNING == 'true'
+        run: ./scripts/windows-signing.sh use-signed "$TARGET"
+
+      - name: Package the portable zip
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: ./scripts/package.sh "$TARGET" zip
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.archive.outputs.name }}
-          path: ${{ steps.archive.outputs.path }}
+          name: packages-${{ matrix.target }}
+          path: target/packages/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -136,10 +210,11 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          path: archives
+          pattern: packages-*
+          path: packages
           merge-multiple: true
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./scripts/publish-release.sh "$GITHUB_REF_NAME" archives
+        run: ./scripts/publish-release.sh "$GITHUB_REF_NAME" packages
