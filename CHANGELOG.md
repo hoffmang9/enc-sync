@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc8] - 2026-12-07
+
 ### Changed
 
 - When the chart_reload_pi plugin removes a request without writing an
