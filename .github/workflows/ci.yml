@@ -144,12 +144,38 @@ jobs:
         with:
           tool: cargo-zigbuild
 
+      # macOS: import the Developer ID certificate into a temporary keychain,
+      # which the action deletes when the job ends. Build and Package sign
+      # with it; then each later step checks one thing (the signatures,
+      # Apple's notarization, the stapled ticket, Gatekeeper), so a failure
+      # names its stage, and each adds its result to the job summary.
+
+      # Apple-Actions is a community project, not Apple's: pinned to a commit.
       - name: Import the Developer ID certificate
+        id: certificate
+        if: env.MACOS_SIGNING == 'true'
+        uses: Apple-Actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
+        with:
+          p12-file-base64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          p12-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+
+      - name: Choose the signing identity
         if: env.MACOS_SIGNING == 'true'
         env:
-          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        run: ./scripts/macos-import-certificate.sh
+          IDENTITIES: ${{ steps.certificate.outputs.identities }}
+        run: |
+          # Sign by SHA-1 hash: a renewed certificate has the same name.
+          selected=$(jq -r '[.[] | select(.name | startswith("Developer ID Application:"))][0]
+            // empty | "\(.hash) \(.name)"' <<< "$IDENTITIES")
+          hash=${selected%% *} name=${selected#* }
+          if [[ -z $selected ]]; then
+            echo "::error title=No Developer ID identity::The .p12 in MACOS_CERTIFICATE_P12_BASE64 imported, but holds no valid Developer ID Application identity (it found: $IDENTITIES)"
+            exit 1
+          fi
+          echo "Signing as $name ($hash)"
+          echo "MACOS_SIGN_IDENTITY=$hash" >> "$GITHUB_ENV"
+          echo "### macOS signing" >> "$GITHUB_STEP_SUMMARY"
+          echo "Identity: \`$name\` (\`$hash\`)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build
         run: ./scripts/build-binary.sh "$TARGET"
@@ -190,13 +216,144 @@ jobs:
       - name: Package
         run: ./scripts/package.sh "$TARGET" ${{ matrix.packages }}
 
-      - name: Notarize
+      - name: Check the macOS signatures
         if: env.MACOS_SIGNING == 'true'
+        run: |
+          {
+            echo "| File | Authority | Team | Secure timestamp | Hardened runtime |"
+            echo "|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          bin=target/$TARGET/dist/enc-sync
+          failed=0
+          for file in "$bin" target/packages/*.dmg; do
+            if ! codesign --verify --strict --verbose=2 "$file"; then
+              echo "::error file=$file,title=Invalid signature::codesign does not accept the signature on $file (output above)"
+              echo "| \`$(basename "$file")\` | invalid or missing signature | | | |" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+              continue
+            fi
+            info=$(codesign --display --verbose=2 "$file" 2>&1)
+            authority=$(sed -n 's/^Authority=//p' <<< "$info" | head -n 1)
+            team=$(sed -n 's/^TeamIdentifier=//p' <<< "$info")
+            timestamp=$(sed -n 's/^Timestamp=//p' <<< "$info")
+            runtime=n/a
+            if [[ $file == "$bin" ]]; then
+              runtime=no
+              grep -q '^CodeDirectory .*flags=.*(runtime)' <<< "$info" && runtime=yes
+            fi
+            echo "| \`$(basename "$file")\` | ${authority:-ad hoc} | $team | ${timestamp:-none} | $runtime |" >> "$GITHUB_STEP_SUMMARY"
+            if [[ $authority != "Developer ID Application:"* ]]; then
+              echo "::error file=$file,title=Not signed with Developer ID::$file is signed by '${authority:-no one (ad hoc)}'"
+              failed=1
+            fi
+            if [[ -z $timestamp ]]; then
+              echo "::error file=$file,title=No secure timestamp::$file has no secure timestamp, which notarization requires"
+              failed=1
+            fi
+            if [[ $runtime == no ]]; then
+              echo "::error file=$file,title=No hardened runtime::$file is not signed with the hardened runtime, which notarization requires"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Notarize the .dmg
+        id: notarize
+        if: env.MACOS_SIGNING == 'true'
+        timeout-minutes: 40
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-        run: ./scripts/notarize-macos.sh target/packages/*.dmg
+        run: |
+          dmg=$(echo target/packages/*.dmg)
+          key=$RUNNER_TEMP/AuthKey_$APPLE_API_KEY_ID.p8
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$APPLE_API_KEY" > "$key"
+          auth=(--key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
+
+          # Waits for Apple's verdict, usually a few minutes.
+          result=$(xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 30m \
+            --output-format json) || true
+          echo "$result"
+          id=$(jq -r '.id // empty' <<< "$result" 2> /dev/null) || true
+          status=$(jq -r '.status // empty' <<< "$result" 2> /dev/null) || true
+          if [[ -z $id ]]; then
+            echo "::error title=Not submitted for notarization::notarytool could not submit $dmg (its error is above). Check the APPLE_API_KEY, APPLE_API_KEY_ID and APPLE_API_ISSUER_ID secrets."
+            exit 1
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+          # Apple's log lists every problem it found, warnings included, even
+          # when it accepts the file.
+          log=$RUNNER_TEMP/notarization-log.json
+          if ! xcrun notarytool log "$id" "${auth[@]}" "$log" > /dev/null; then
+            echo "::warning title=No notarization log::Could not fetch Apple's log for submission $id"
+          fi
+          if [[ -s $log ]]; then
+            while IFS=$'\t' read -r severity path message; do
+              level=warning
+              [[ $severity == error ]] && level=error
+              echo "::$level title=Notarization $severity::$path: $message"
+            done < <(jq -r '.issues // [] | .[] | [.severity, .path, .message] | @tsv' "$log")
+          fi
+          {
+            echo "### Notarization"
+            echo "Submission \`$id\`: **${status:-no status}**"
+            echo
+            if [[ -s $log ]]; then
+              jq -r 'if (.issues // []) == [] then "Apple reported no issues."
+                else ("| Severity | Path | Message |", "|---|---|---|",
+                  (.issues[] | "| \(.severity) | `\(.path)` | \(.message) |")) end' "$log"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ $status != Accepted ]]; then
+            echo "::error title=Notarization ${status:-failed}::Apple did not accept $dmg (submission $id). Its log is in the job summary and the notarization-log artifact."
+            exit 1
+          fi
+
+      - name: Upload the notarization log
+        if: always() && steps.notarize.outputs.id != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: notarization-log
+          path: ${{ runner.temp }}/notarization-log.json
+          if-no-files-found: ignore
+
+      - name: Staple the notarization ticket
+        if: env.MACOS_SIGNING == 'true'
+        run: |
+          dmg=$(echo target/packages/*.dmg)
+          # Apple's ticket service can lag the verdict by a few seconds.
+          for attempt in 1 2 3; do
+            xcrun stapler staple "$dmg" && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error title=Not stapled::stapler could not attach the notarization ticket to $dmg"
+              exit 1
+            fi
+            echo "::warning title=Stapling retried::stapler failed (attempt $attempt); retrying in 30 seconds"
+            sleep 30
+          done
+          xcrun stapler validate "$dmg"
+          echo "Ticket stapled to \`$(basename "$dmg")\`." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check that Gatekeeper accepts the .dmg
+        if: env.MACOS_SIGNING == 'true'
+        run: |
+          dmg=$(echo target/packages/*.dmg)
+          if ! verdict=$(spctl --assess --type open --context context:primary-signature \
+              --verbose=2 "$dmg" 2>&1); then
+            echo "$verdict"
+            echo "::error file=$dmg,title=Gatekeeper rejects the .dmg::${verdict//$'\n'/%0A}"
+            exit 1
+          fi
+          echo "$verdict"
+          source=$(sed -n 's/^source=//p' <<< "$verdict")
+          echo "Gatekeeper: accepted, source **${source:-unknown}**." >> "$GITHUB_STEP_SUMMARY"
+          if [[ $source != "Notarized Developer ID" ]]; then
+            echo "::error file=$dmg,title=Not notarized::Gatekeeper accepts $dmg as '$source', not 'Notarized Developer ID'"
+            exit 1
+          fi
 
       - name: Sign the .msi
         if: env.WINDOWS_SIGNING == 'true'

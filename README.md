@@ -366,14 +366,17 @@ Secrets and variables > Actions**). Each platform is turned on by a variable, an
 it is off CI builds the same files unsigned (macOS binaries are signed ad hoc).
 
 **macOS** signs the binary and the `.dmg` with a Developer ID Application certificate,
-then notarizes the `.dmg` with Apple and staples the ticket to it
-([`scripts/macos-import-certificate.sh`](scripts/macos-import-certificate.sh),
-[`scripts/notarize-macos.sh`](scripts/notarize-macos.sh)), on pushes to `main` and on
-tags. It needs:
+then notarizes the `.dmg` with Apple and staples the ticket to it, on pushes to `main`
+and on tags. The certificate goes into a temporary keychain through the community
+[Apple-Actions/import-codesign-certs](https://github.com/Apple-Actions/import-codesign-certs)
+action, pinned to a commit; Apple's own `codesign`, `notarytool`, `stapler` and `spctl` do
+the rest, one workflow step per stage, and each step adds its result (signing identity,
+signatures, Apple's notarization log, Gatekeeper's verdict) to the job summary. Apple's
+log is also kept as the `notarization-log` artifact. It needs:
 
 | Kind | Name | Value |
 |---|---|---|
-| Secret | `MACOS_CERTIFICATE_P12_BASE64` | The certificate and its private key, exported from Keychain Access as a `.p12`, base64-encoded (`base64 -i cert.p12`) |
+| Secret | `MACOS_CERTIFICATE_P12_BASE64` | The certificate and its private key, as a `.p12` (exported from Keychain Access, or made with `openssl pkcs12 -export`), base64-encoded (`base64 -i cert.p12`) |
 | Secret | `MACOS_CERTIFICATE_PASSWORD` | The `.p12`'s password |
 | Secret | `APPLE_API_KEY` | The contents of an App Store Connect API key's `AuthKey_<id>.p8` (a team key with the Developer role) |
 | Secret | `APPLE_API_KEY_ID` | That key's ID |
