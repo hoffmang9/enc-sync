@@ -2,12 +2,14 @@ name: CI
 
 # Pull requests and main: lint, test, and build the release files.
 # Tags (bare semver, e.g. 1.0.0-rc5): the same, then publish a GitHub Release.
+# Run workflow (manual, any branch): the same as main.
 
 on:
   pull_request:
   push:
     branches: [main]
     tags: ['[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -73,7 +75,7 @@ jobs:
   # turn it on, set the repository variable MACOS_SIGNING or WINDOWS_SIGNING
   # to "true" (Settings > Secrets and variables > Actions > Variables), with
   # the secrets and variables the steps below name. Both sign on pushes to
-  # main and on tags, never on pull requests.
+  # main and on tags, macOS on manual runs too, never on pull requests.
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -110,7 +112,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      MACOS_SIGNING: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && github.event_name == 'push' }}
+      MACOS_SIGN_IDENTITY: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'Developer ID Application' || '' }}
       WINDOWS_SIGNING: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.event_name == 'push' }}
     defaults:
       run:
@@ -145,11 +147,11 @@ jobs:
           tool: cargo-zigbuild
 
       - name: Import the Developer ID certificate
-        if: env.MACOS_SIGNING == 'true'
-        env:
-          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        run: ./scripts/macos-import-certificate.sh
+        if: env.MACOS_SIGN_IDENTITY
+        uses: Apple-Actions/import-codesign-certs@v7
+        with:
+          p12-file-base64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          p12-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
 
       - name: Build
         run: ./scripts/build-binary.sh "$TARGET"
@@ -188,15 +190,21 @@ jobs:
           exclude-interactive-browser-credential: true
 
       - name: Package
-        run: ./scripts/package.sh "$TARGET" ${{ matrix.packages }}
+        id: package
+        run: |
+          ./scripts/package.sh "$TARGET" ${{ matrix.packages }}
+          if [[ $TARGET == universal-apple-darwin ]]; then
+            echo "dmg=$(echo target/packages/*.dmg)" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Notarize
-        if: env.MACOS_SIGNING == 'true'
-        env:
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-        run: ./scripts/notarize-macos.sh target/packages/*.dmg
+        if: env.MACOS_SIGN_IDENTITY
+        uses: Apple-Actions/notarize@v1
+        with:
+          path: ${{ steps.package.outputs.dmg }}
+          issuer-id: ${{ secrets.APPLE_API_ISSUER_ID }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-private-key: ${{ secrets.APPLE_API_KEY }}
 
       - name: Sign the .msi
         if: env.WINDOWS_SIGNING == 'true'
@@ -235,7 +243,7 @@ jobs:
 
   release:
     name: Release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [lint, test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
