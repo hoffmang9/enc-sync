@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release signing, off until its credentials are set up: macOS files signed
   with a Developer ID and notarized by Apple, and Windows files signed with
   Azure Artifact Signing. See "Release signing" in the README.
+- An icon, the same as the chart_reload_pi plugin's: on `enc-sync.exe`, on
+  the installed app in Windows Settings > Apps, and on the mounted `.dmg`.
 
 ### Changed
 

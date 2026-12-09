@@ -27,6 +27,8 @@
                   DowngradeErrorMessage="A newer version of enc-sync is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="enc_sync.ico" SourceFile="packaging\windows\enc-sync.ico" />
+    <Property Id="ARPPRODUCTICON" Value="enc_sync.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/hoffmang9/enc-sync" />
     <Property Id="ARPHELPLINK" Value="https://github.com/hoffmang9/enc-sync#readme" />
     <Property Id="ARPCOMMENTS" Value="Version $(var.DisplayVersion)" />

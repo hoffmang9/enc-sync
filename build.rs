@@ -26,6 +26,16 @@ fn main() {
     let out_path = Path::new(&out_dir).join("sources_generated.rs");
     fs::write(&out_path, generate_rust(sources.len(), &sources))
         .expect("write sources_generated.rs");
+
+    // enc-sync.exe's icon (scripts/make-icons.sh makes it).
+    #[cfg(windows)]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=packaging/windows/enc-sync.ico");
+        winresource::WindowsResource::new()
+            .set_icon("packaging/windows/enc-sync.ico")
+            .compile()
+            .expect("compile the Windows icon resource");
+    }
 }
 
 fn generate_rust(source_count: usize, sources: &[OpenCPNChartSourceRecord]) -> String {
