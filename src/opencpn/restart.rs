@@ -96,11 +96,14 @@ pub(super) fn bring_up(
 }
 
 /// Run `change` with OpenCPN closed: ask the OpenCPN at `opencpn` to quit
-/// first if it runs, and start it again afterwards.
+/// first if it runs, and start it again afterwards. Only setup on macOS uses
+/// it so far.
+#[cfg(target_os = "macos")]
 pub(crate) fn while_closed<T>(opencpn: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
     while_closed_with(&mut SystemHost::new(opencpn), Timing::DEFAULT, change)
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn while_closed_with<T>(
     host: &mut impl Host,
     timing: Timing,

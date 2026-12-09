@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 
 use crate::Config;
 pub(crate) use plugin::data_dirs;
+#[cfg(target_os = "macos")]
 pub(crate) use restart::while_closed;
 use restart::{bring_up, Host, SystemHost, Timing};
 
