@@ -366,10 +366,8 @@ Secrets and variables > Actions**). Each platform is turned on by a variable, an
 it is off CI builds the same files unsigned (macOS binaries are signed ad hoc).
 
 **macOS** signs the binary and the `.dmg` with a Developer ID Application certificate,
-then notarizes the `.dmg` with Apple and staples the ticket to it, using the community
-[Apple-Actions](https://github.com/Apple-Actions) `import-codesign-certs` and `notarize`
-actions, on pushes to `main`, on tags, and on manual runs (**Actions > CI > Run
-workflow**), which let you try a signing change on its branch. It needs:
+then notarizes the `.dmg` with Apple and staples the ticket to it, on pushes to `main`,
+on tags, and on manual runs (**Actions > CI > Run workflow**). It needs:
 
 | Kind | Name | Value |
 |---|---|---|

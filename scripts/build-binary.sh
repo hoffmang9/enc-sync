@@ -8,11 +8,10 @@
 # Leaves the binary in target/<target>/dist/ (enc-sync, or enc-sync.exe).
 #
 # The macOS binary is signed with the Developer ID identity in
-# MACOS_SIGN_IDENTITY (a name or SHA-1 hash) when it is set, as CI sets it,
-# with the hardened runtime and a secure timestamp, as notarization requires.
-# Otherwise it is signed ad hoc. CI signs the Windows binary in a later step.
-# armv7 (32-bit Raspberry Pi OS) is cross-compiled with cargo-zigbuild, which
-# needs Zig.
+# MACOS_SIGN_IDENTITY when it is set (CI sets it), with the hardened runtime
+# and a secure timestamp, as notarization requires. Otherwise it is signed ad
+# hoc. CI signs the Windows binary in a later step. armv7 (32-bit Raspberry Pi
+# OS) is cross-compiled with cargo-zigbuild, which needs Zig.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

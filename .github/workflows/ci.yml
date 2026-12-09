@@ -2,10 +2,7 @@ name: CI
 
 # Pull requests and main: lint, test, and build the release files.
 # Tags (bare semver, e.g. 1.0.0-rc5): the same, then publish a GitHub Release.
-# Run workflow (workflow_dispatch), on any branch: the same as main, macOS
-# signing included, to try a signing change before it merges; Windows signs
-# only on main and tags. Pull requests never sign: they run the pull
-# request's own workflow, which must not get the signing credentials.
+# Run workflow (manual, any branch): the same as main.
 
 on:
   pull_request:
@@ -78,7 +75,7 @@ jobs:
   # turn it on, set the repository variable MACOS_SIGNING or WINDOWS_SIGNING
   # to "true" (Settings > Secrets and variables > Actions > Variables), with
   # the secrets and variables the steps below name. Both sign on pushes to
-  # main and on tags, never on pull requests.
+  # main and on tags, macOS on manual runs too, never on pull requests.
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -115,7 +112,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      MACOS_SIGNING: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+      MACOS_SIGN_IDENTITY: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'Developer ID Application' || '' }}
       WINDOWS_SIGNING: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.event_name == 'push' }}
     defaults:
       run:
@@ -149,25 +146,12 @@ jobs:
         with:
           tool: cargo-zigbuild
 
-      # macOS: the community Apple-Actions (not Apple's own), pinned to commits.
-      # The certificate goes into a temporary keychain, deleted when the job
-      # ends; Build and Package sign by the identity's SHA-1 hash.
       - name: Import the Developer ID certificate
-        id: certificate
-        if: env.MACOS_SIGNING == 'true'
-        uses: Apple-Actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
+        if: env.MACOS_SIGN_IDENTITY
+        uses: Apple-Actions/import-codesign-certs@v7
         with:
           p12-file-base64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           p12-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-
-      - name: Choose the signing identity
-        if: env.MACOS_SIGNING == 'true'
-        env:
-          IDENTITIES: ${{ steps.certificate.outputs.identities }}
-        run: |
-          hash=$(jq -r 'map(select(.name | startswith("Developer ID Application:")))[0].hash // empty' <<< "$IDENTITIES")
-          [[ -n $hash ]] || { echo "::error::No Developer ID Application identity in the .p12: $IDENTITIES"; exit 1; }
-          echo "MACOS_SIGN_IDENTITY=$hash" >> "$GITHUB_ENV"
 
       - name: Build
         run: ./scripts/build-binary.sh "$TARGET"
@@ -213,11 +197,9 @@ jobs:
             echo "dmg=$(echo target/packages/*.dmg)" >> "$GITHUB_OUTPUT"
           fi
 
-      # Submits, waits for Apple's verdict (printing its log if it is not
-      # Accepted), staples the ticket, and checks the .dmg with Gatekeeper.
       - name: Notarize
-        if: env.MACOS_SIGNING == 'true'
-        uses: Apple-Actions/notarize@d649d467921916bbaa3a37e32c825f01535ae843 # v1.1.0
+        if: env.MACOS_SIGN_IDENTITY
+        uses: Apple-Actions/notarize@v1
         with:
           path: ${{ steps.package.outputs.dmg }}
           issuer-id: ${{ secrets.APPLE_API_ISSUER_ID }}
@@ -261,7 +243,6 @@ jobs:
 
   release:
     name: Release
-    # Only a pushed tag publishes, not a manual run started on a tag.
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [lint, test, build]
     runs-on: ubuntu-latest
