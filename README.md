@@ -365,9 +365,15 @@ Signing is off until its credentials are in the repository's settings (**Setting
 Secrets and variables > Actions**). Each platform is turned on by a variable, and while
 it is off CI builds the same files unsigned (macOS binaries are signed ad hoc).
 
+Signing runs on pushes to `main` and on tags. macOS signing also runs on manual runs
+(**Actions > CI > Run workflow**, or `gh workflow run ci.yml --ref <branch>`), which let
+you try a macOS signing change on its branch before it merges; only people with write
+access can start one, and a manual run on a tag does not publish a release. Pull
+requests never sign: they run the pull request's own copy of the workflow, which must
+not get the signing credentials.
+
 **macOS** signs the binary and the `.dmg` with a Developer ID Application certificate,
-then notarizes the `.dmg` with Apple and staples the ticket to it, on pushes to `main`
-and on tags. The certificate goes into a temporary keychain through the community
+then notarizes the `.dmg` with Apple and staples the ticket to it. The certificate goes into a temporary keychain through the community
 [Apple-Actions/import-codesign-certs](https://github.com/Apple-Actions/import-codesign-certs)
 action, pinned to a commit; Apple's own `codesign`, `notarytool`, `stapler` and `spctl` do
 the rest, one workflow step per stage, and each step adds its result (signing identity,

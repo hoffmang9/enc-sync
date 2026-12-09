@@ -2,12 +2,17 @@ name: CI
 
 # Pull requests and main: lint, test, and build the release files.
 # Tags (bare semver, e.g. 1.0.0-rc5): the same, then publish a GitHub Release.
+# Run workflow (workflow_dispatch), on any branch: the same as main, macOS
+# signing included, to try a signing change before it merges; Windows signs
+# only on main and tags. Pull requests never sign: they run the pull
+# request's own workflow, which must not get the signing credentials.
 
 on:
   pull_request:
   push:
     branches: [main]
     tags: ['[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -110,7 +115,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      MACOS_SIGNING: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && github.event_name == 'push' }}
+      MACOS_SIGNING: ${{ matrix.target == 'universal-apple-darwin' && vars.MACOS_SIGNING == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
       WINDOWS_SIGNING: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.WINDOWS_SIGNING == 'true' && github.event_name == 'push' }}
     defaults:
       run:
@@ -392,7 +397,8 @@ jobs:
 
   release:
     name: Release
-    if: github.ref_type == 'tag'
+    # Only a pushed tag publishes, not a manual run started on a tag.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [lint, test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
