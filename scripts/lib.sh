@@ -9,6 +9,12 @@
 # shellcheck disable=SC2034  # used by the scripts that source this one
 macos_identifier=io.github.hoffmang9.enc-sync
 
+# The chart_reload_pi release in the macOS app, and its tarball's SHA-256.
+# shellcheck disable=SC2034
+plugin_version=0.1.1
+# shellcheck disable=SC2034
+plugin_macos_sha256=96bfaa1bd22b267957a28fcde889704c0cf8de7d8f82d8e7cd7692368f692cf3
+
 fail() {
   echo "$*" >&2
   exit 1

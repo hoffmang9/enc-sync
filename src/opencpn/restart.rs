@@ -82,12 +82,7 @@ pub(super) fn bring_up(
             );
             return Ok(());
         }
-        log::info!("Asking OpenCPN to quit ({})", describe_pids(&pids));
-        host.quit();
-        let (exited, pids) = wait_for(host, timing.quit_timeout, timing.poll, |pids| {
-            pids.is_empty()
-        })
-        .context("checking whether OpenCPN has quit; it may need starting by hand")?;
+        let (exited, pids) = quit(host, &pids, timing)?;
         if !exited {
             bail!(
                 "OpenCPN ({}) did not quit within {}s, so it was not restarted; \
@@ -96,10 +91,56 @@ pub(super) fn bring_up(
                 timing.quit_timeout.as_secs()
             );
         }
+    }
+    launch_and_check(host, rebuild_db, timing)
+}
+
+/// Run `change` with OpenCPN closed: ask the OpenCPN at `opencpn` to quit
+/// first if it runs, and start it again afterwards.
+pub(crate) fn while_closed<T>(opencpn: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
+    while_closed_with(&mut SystemHost::new(opencpn), Timing::DEFAULT, change)
+}
+
+fn while_closed_with<T>(
+    host: &mut impl Host,
+    timing: Timing,
+    change: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let pids = host
+        .running()
+        .context("cannot tell whether OpenCPN is running")?;
+    if !pids.is_empty() {
+        let (exited, still) = quit(host, &pids, timing)?;
+        if !exited {
+            bail!(
+                "OpenCPN ({}) did not quit within {}s; quit it, then try again",
+                describe_pids(&still),
+                timing.quit_timeout.as_secs()
+            );
+        }
+    }
+    let result = change();
+    if !pids.is_empty() {
+        launch_and_check(host, false, timing)?;
+    }
+    result
+}
+
+/// Ask the OpenCPN running as `pids` to quit, and wait up to
+/// `timing.quit_timeout` for it to exit. Returns whether it did, and the
+/// PIDs last seen.
+fn quit(host: &mut impl Host, pids: &[u32], timing: Timing) -> Result<(bool, Vec<u32>)> {
+    log::info!("Asking OpenCPN to quit ({})", describe_pids(pids));
+    host.quit();
+    let (exited, pids) = wait_for(host, timing.quit_timeout, timing.poll, |pids| {
+        pids.is_empty()
+    })
+    .context("checking whether OpenCPN has quit; it may need starting by hand")?;
+    if exited {
         log::info!("OpenCPN has quit");
         thread::sleep(timing.settle);
     }
-    launch_and_check(host, rebuild_db, timing)
+    Ok((exited, pids))
 }
 
 /// Launch OpenCPN and wait for its process, up to [`START_ATTEMPTS`] times.
@@ -376,6 +417,36 @@ mod tests {
 
     fn start(opencpn: &mut FakeOpenCpn) -> Result<()> {
         bring_up(opencpn, false, false, FAST)
+    }
+
+    #[test]
+    fn while_closed_quits_changes_and_starts_again() {
+        let mut opencpn = FakeOpenCpn::new(&[100]);
+        while_closed_with(&mut opencpn, FAST, || Ok(())).unwrap();
+        assert_eq!(opencpn.events, ["quit", "launch while []"]);
+        assert_eq!(opencpn.running, [500]);
+    }
+
+    #[test]
+    fn while_closed_leaves_a_closed_opencpn_closed() {
+        let mut opencpn = FakeOpenCpn::new(&[]);
+        while_closed_with(&mut opencpn, FAST, || Ok(())).unwrap();
+        assert!(opencpn.events.is_empty());
+    }
+
+    #[test]
+    fn while_closed_changes_nothing_if_opencpn_does_not_quit() {
+        let mut opencpn = FakeOpenCpn::new(&[100]);
+        opencpn.exits_after = None;
+        let mut changed = false;
+        let error = while_closed_with(&mut opencpn, FAST, || {
+            changed = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!changed);
+        assert!(format!("{error:#}").contains("did not quit within"));
+        assert_eq!(opencpn.events, ["quit"]);
     }
 
     #[test]

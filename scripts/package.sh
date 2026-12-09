@@ -7,8 +7,10 @@
 #
 #   tar   .tar.gz with a folder enc-sync-<target>/ holding the files below
 #   zip   .zip with the files at its root (Windows)
-#   dmg   .dmg disk image with the files (macOS); signed when
-#         MACOS_SIGN_IDENTITY is set, and then ready to notarize
+#   dmg   .dmg disk image (macOS) with enc-sync.app, which holds the binary
+#         and the chart_reload_pi plugin and runs enc-sync setup when opened,
+#         and the documents; signed when MACOS_SIGN_IDENTITY is set, and
+#         then ready to notarize
 #   msi   .msi installer (Windows, WiX Toolset 3): installs into
 #         Program Files\enc-sync and adds that folder to PATH
 #   deb   .deb package (Debian, Ubuntu, Raspberry Pi OS; needs dpkg-deb):
@@ -57,9 +59,34 @@ package_zip() {
   echo "$out/$name.zip"
 }
 
+# make_app DIR: enc-sync.app in DIR, signed like the binary.
+make_app() {
+  local app=$1/enc-sync.app downloads=target/downloads
+  local tarball=chart_reload_pi-${plugin_version}_darwin-wx32-11-arm64-x86_64.tar.gz
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$downloads"
+  [[ -f $downloads/$tarball ]] ||
+    curl -fsSL -o "$downloads/$tarball" \
+      "https://github.com/hoffmang9/chart_reload_pi/releases/download/v$plugin_version/$tarball"
+  echo "$plugin_macos_sha256  $downloads/$tarball" | shasum -a 256 -c --quiet ||
+    fail "$downloads/$tarball does not match its SHA-256 in lib.sh"
+  cp "$bin" "$app/Contents/MacOS/"
+  cp packaging/macos/enc-sync.icns "$downloads/$tarball" "$app/Contents/Resources/"
+  sed "s/@VERSION@/${version%%-*}/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+  if [[ -n ${MACOS_SIGN_IDENTITY:-} ]]; then
+    codesign --force --sign "$MACOS_SIGN_IDENTITY" --options runtime --timestamp "$app"
+  else
+    codesign --force --sign - "$app"
+  fi
+  codesign --verify --strict --verbose=2 "$app"
+}
+
 package_dmg() {
   local folder=target/stage/dmg dmg=$out/$name.dmg rw=target/stage/dmg.dmg volume attempt
-  stage "$folder"
+  rm -rf "$folder"
+  mkdir -p "$folder"
+  cp "${docs[@]}" "$folder/"
+  make_app "$folder"
+  ln -s /Applications "$folder/Applications"
   cp packaging/macos/enc-sync.icns "$folder/.VolumeIcon.icns"
   rm -f "$dmg"
   # hdiutil now and then fails with "Resource busy" on CI machines.

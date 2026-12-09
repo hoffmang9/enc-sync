@@ -22,12 +22,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Azure Artifact Signing. See "Release signing" in the README.
 - An icon, the same as the chart_reload_pi plugin's: on `enc-sync.exe`, on
   the installed app in Windows Settings > Apps, and on the mounted `.dmg`.
+- `enc-sync setup`. On every platform it checks that OpenCPN is installed and
+  has ENC charts from its Chart Downloader, and says which to install first if
+  not. On macOS it then, after one click, installs and enables the
+  chart_reload_pi plugin, writes `~/.enc-sync/config.toml` from OpenCPN's chart
+  folder, and has launchd run enc-sync every night at 3:15, starting with a
+  first run. The `.dmg` now holds `enc-sync.app`, with the plugin bundled,
+  which runs setup when opened.
 
 ### Changed
 
 - CI builds with `scripts/build-binary.sh` and `scripts/package.sh` instead of
   `scripts/build-archive.sh`, and a release fails unless all ten release files
   were built.
+- Without `opencpn_path`, enc-sync also looks for OpenCPN where its installers
+  put it: `Program Files\OpenCPN` on Windows and a Flatpak install on Linux,
+  besides `PATH` and `/Applications/OpenCPN.app`. Windows and Flatpak users no
+  longer need `opencpn_path` for enc-sync to reload or restart OpenCPN.
 
 ## [1.0.0-rc8] - 2026-12-07
 
