@@ -365,24 +365,15 @@ Signing is off until its credentials are in the repository's settings (**Setting
 Secrets and variables > Actions**). Each platform is turned on by a variable, and while
 it is off CI builds the same files unsigned (macOS binaries are signed ad hoc).
 
-Signing runs on pushes to `main` and on tags. macOS signing also runs on manual runs
-(**Actions > CI > Run workflow**, or `gh workflow run ci.yml --ref <branch>`), which let
-you try a macOS signing change on its branch before it merges; only people with write
-access can start one, and a manual run on a tag does not publish a release. Pull
-requests never sign: they run the pull request's own copy of the workflow, which must
-not get the signing credentials.
-
 **macOS** signs the binary and the `.dmg` with a Developer ID Application certificate,
-then notarizes the `.dmg` with Apple and staples the ticket to it. The certificate goes into a temporary keychain through the community
-[Apple-Actions/import-codesign-certs](https://github.com/Apple-Actions/import-codesign-certs)
-action, pinned to a commit; Apple's own `codesign`, `notarytool`, `stapler` and `spctl` do
-the rest, one workflow step per stage, and each step adds its result (signing identity,
-signatures, Apple's notarization log, Gatekeeper's verdict) to the job summary. Apple's
-log is also kept as the `notarization-log` artifact. It needs:
+then notarizes the `.dmg` with Apple and staples the ticket to it, using the community
+[Apple-Actions](https://github.com/Apple-Actions) `import-codesign-certs` and `notarize`
+actions, on pushes to `main`, on tags, and on manual runs (**Actions > CI > Run
+workflow**), which let you try a signing change on its branch. It needs:
 
 | Kind | Name | Value |
 |---|---|---|
-| Secret | `MACOS_CERTIFICATE_P12_BASE64` | The certificate and its private key, as a `.p12` (exported from Keychain Access, or made with `openssl pkcs12 -export`), base64-encoded (`base64 -i cert.p12`) |
+| Secret | `MACOS_CERTIFICATE_P12_BASE64` | The certificate and its private key, exported from Keychain Access as a `.p12`, base64-encoded (`base64 -i cert.p12`) |
 | Secret | `MACOS_CERTIFICATE_PASSWORD` | The `.p12`'s password |
 | Secret | `APPLE_API_KEY` | The contents of an App Store Connect API key's `AuthKey_<id>.p8` (a team key with the Developer role) |
 | Secret | `APPLE_API_KEY_ID` | That key's ID |
