@@ -58,18 +58,26 @@ package_zip() {
 }
 
 package_dmg() {
-  local folder=target/stage/dmg dmg=$out/$name.dmg attempt
+  local folder=target/stage/dmg dmg=$out/$name.dmg rw=target/stage/dmg.dmg volume attempt
   stage "$folder"
+  cp packaging/macos/enc-sync.icns "$folder/.VolumeIcon.icns"
   rm -f "$dmg"
   # hdiutil now and then fails with "Resource busy" on CI machines.
   for attempt in 1 2 3; do
-    if hdiutil create -quiet -volname enc-sync -srcfolder "$folder" -format UDZO \
-        -ov "$dmg"; then
+    if hdiutil create -quiet -volname enc-sync -srcfolder "$folder" -format UDRW \
+        -ov "$rw"; then
       break
     fi
     [[ $attempt -lt 3 ]] || fail "hdiutil could not create $dmg"
     sleep 5
   done
+  # The volume shows .VolumeIcon.icns only with its custom icon flag set,
+  # which hdiutil create cannot set.
+  volume=$(hdiutil attach -nobrowse "$rw" | awk -F'\t' '/\/Volumes\// {print $NF}')
+  SetFile -a C "$volume"
+  hdiutil detach -quiet "$volume"
+  hdiutil convert -quiet "$rw" -format UDZO -o "$dmg"
+  rm -f "$rw"
   if [[ -n ${MACOS_SIGN_IDENTITY:-} ]]; then
     codesign --force --sign "$MACOS_SIGN_IDENTITY" --timestamp "$dmg"
     codesign --verify --strict --verbose=2 "$dmg"

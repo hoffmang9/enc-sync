@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- enc-sync's icon, the same as chart_reload_pi's (src/icon.svg there): a
+       paper chart with a reload badge. scripts/make-icons.sh makes the macOS
+       and Windows icons from it. -->
+  <rect x="0" y="0" width="64" height="64" rx="12" fill="#9CCBE6"/>
+  <path d="M0 12 A12 12 0 0 1 12 0 H38 C33 10 25 13 22 21 C19 30 9 35 0 37 Z"
+        fill="#E8C77A" stroke="#7A5A1E" stroke-width="1.5"/>
+  <path d="M0 47 C14 43 30 31 46 0" fill="none" stroke="#2F6E9E"
+        stroke-width="1.6" stroke-dasharray="3 2"/>
+  <path d="M32 0 V64 M0 32 H64" fill="none" stroke="#FFFFFF"
+        stroke-opacity="0.55" stroke-width="1"/>
+  <circle cx="14" cy="50" r="2.6" fill="#C0392B"/>
+  <rect x="0.5" y="0.5" width="63" height="63" rx="11.5" fill="none"
+        stroke="#4F7591" stroke-width="1"/>
+  <circle cx="45" cy="45" r="16" fill="#0B4F7C" stroke="#FFFFFF"
+          stroke-width="1.5"/>
+  <path d="M49 38.07 A8 8 0 1 1 39.86 38.87" fill="none" stroke="#FFFFFF"
+        stroke-width="2.8" stroke-linecap="round"/>
+  <path d="M43.38 35.91 L37.29 35.81 L42.43 41.93 Z" fill="#FFFFFF"/>
+</svg>
