@@ -29,6 +29,7 @@ mod charts;
 mod config;
 pub mod logging;
 mod opencpn;
+mod setup;
 mod source_taxonomy;
 mod sources;
 #[cfg(any(test, feature = "test-helpers"))]
@@ -41,6 +42,7 @@ use anyhow::{anyhow, bail, Result};
 
 pub use catalog::{parse_catalog, Catalog, Cell, Edition, InvalidCell};
 pub use config::{home_dir, load_config, Config};
+pub use setup::setup;
 pub use sources::ChartSource;
 
 use atomic_file::Stager;

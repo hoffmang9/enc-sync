@@ -281,8 +281,10 @@ a second copy. When OpenCPN is not running, enc-sync starts it if
 enc-sync finds OpenCPN among your own processes (not other users') by name
 (`opencpn`, or the name of the `opencpn_path` executable), using `ps`, or
 `tasklist` on Windows. Set `opencpn_path` to use an
-OpenCPN executable that is not on `PATH` or in `/Applications`; enc-sync checks
-that it exists before downloading anything.
+OpenCPN executable that is not on `PATH` or where OpenCPN's installers put it
+(`/Applications/OpenCPN.app` on macOS, `Program Files\OpenCPN` on Windows, a
+Flatpak install on Linux); enc-sync checks that it exists before downloading
+anything.
 
 ### The chart_reload plugin
 

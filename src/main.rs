@@ -27,7 +27,11 @@ mod test_env;
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let (config_path, options) = parse_args()?;
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "setup") || (args.len() == 1 && in_app_bundle()) {
+        return setup(args.get(2..).unwrap_or_default());
+    }
+    let (config_path, options) = parse_args(&args)?;
     logging::routine(
         options.into(),
         &format!("Using config {}", config_path.display()),
@@ -46,8 +50,21 @@ fn discover_config_path() -> Option<PathBuf> {
         .filter(|path| path.is_file())
 }
 
-fn parse_args() -> Result<(PathBuf, RunOptions)> {
-    let args: Vec<String> = std::env::args().collect();
+/// Whether this is the executable of a macOS app, opened from Finder.
+fn in_app_bundle() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"))
+}
+
+fn setup(args: &[String]) -> Result<()> {
+    let plugin = match args {
+        [] => None,
+        [flag, path] if flag == "--plugin" => Some(PathBuf::from(path)),
+        _ => bail!("usage: enc-sync setup [--plugin TARBALL]"),
+    };
+    enc_sync::setup(plugin)
+}
+
+fn parse_args(args: &[String]) -> Result<(PathBuf, RunOptions)> {
     let mut config_path = None;
     let mut options = RunOptions::default();
 
@@ -97,11 +114,16 @@ fn help_text() -> &'static str {
 
 Usage:
   enc-sync [--config /path/to/enc-sync.toml] [--catalog-only] [--cron]
+  enc-sync setup [--plugin TARBALL]
 
 Options:
   --config PATH    Config file (default: ./enc-sync.toml, then ~/.enc-sync/config.toml)
   --catalog-only   Download latest catalogs only; do not download chart cells or restart OpenCPN
   --cron           Quieter routine progress logs for cron (errors and downloads stay at info)
+
+setup checks that OpenCPN is installed and has ENC charts from its Chart
+Downloader. On macOS it then installs and enables the chart_reload_pi plugin
+(bundled with the app, or TARBALL) and runs enc-sync every night.
 
 Chart folders mirror OpenCPN Chart Downloader defaults under chart_dir/ENC/
 (US_CA, US_OR, US_REGION14, US_CGD13, US, US_INLAND, …).

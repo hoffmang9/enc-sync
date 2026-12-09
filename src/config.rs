@@ -44,8 +44,9 @@ pub struct Config {
     /// Pass `-D` (full chart database rebuild) when (re)starting OpenCPN.
     #[serde(default = "default_true")]
     pub rebuild_chart_db: bool,
-    /// OpenCPN executable to run. Defaults to `opencpn` on `PATH`, then
-    /// `/Applications/OpenCPN.app/Contents/MacOS/OpenCPN`.
+    /// OpenCPN executable to run. Defaults to `opencpn` on `PATH`, then where
+    /// OpenCPN's installers put it: `/Applications/OpenCPN.app` on macOS,
+    /// `Program Files\OpenCPN` on Windows, a Flatpak install on Linux.
     #[serde(default)]
     pub opencpn_path: Option<PathBuf>,
     /// OpenCPN's data folder (the one holding `opencpn.ini`), where the

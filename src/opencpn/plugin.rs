@@ -31,7 +31,7 @@ pub(super) struct Plugin {
 
 /// OpenCPN data folders to look in, most likely first: `configured` alone
 /// if set, else the platform defaults (see the plugin's PROTOCOL.md).
-pub(super) fn data_dirs(configured: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn data_dirs(configured: Option<&Path>) -> Vec<PathBuf> {
     if let Some(dir) = configured {
         return vec![dir.to_path_buf()];
     }

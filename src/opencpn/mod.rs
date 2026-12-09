@@ -6,6 +6,7 @@ mod plugin;
 mod processes;
 mod restart;
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -17,6 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::Config;
+pub(crate) use plugin::data_dirs;
+#[cfg(target_os = "macos")]
+pub(crate) use restart::while_closed;
 use restart::{bring_up, Host, SystemHost, Timing};
 
 /// How long to wait for `opencpn --remote --update_charts` to answer.
@@ -139,7 +143,7 @@ pub(crate) fn plan(opts: &OpenCpnOptions, outcome: Option<&RemoteUpdate>) -> Act
 pub(crate) fn reload_charts(opts: &OpenCpnOptions) -> Result<()> {
     reload_charts_with(
         opts,
-        || find_opencpn(opts),
+        || find_opencpn(opts.path.as_deref()),
         |opencpn| request_plugin_reload(opts, opencpn),
         |opencpn| {
             update_with_retries(
@@ -328,40 +332,49 @@ pub(crate) fn classify_remote_update(exit_code: Option<i32>, stderr: &str) -> Re
     })
 }
 
-fn find_opencpn(opts: &OpenCpnOptions) -> Option<PathBuf> {
-    if let Some(path) = &opts.path {
-        return Some(path.clone());
+/// The OpenCPN executable: `configured` if set, else the first of
+/// [`install_locations`] that exists.
+pub(crate) fn find_opencpn(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        return Some(path.to_path_buf());
     }
-    [
-        which_opencpn(),
-        Some(PathBuf::from(
-            "/Applications/OpenCPN.app/Contents/MacOS/OpenCPN",
-        )),
-        Some(PathBuf::from(
-            "/Applications/OpenCPN.app/Contents/MacOS/opencpn",
-        )),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|candidate| candidate.is_file())
+    install_locations(std::env::var_os("PATH"))
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
-fn which_opencpn() -> Option<PathBuf> {
-    Command::new("sh")
-        .arg("-c")
-        .arg("command -v opencpn")
-        .stdout(Stdio::piped())
-        .output()
-        .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                Some(PathBuf::from(
-                    String::from_utf8_lossy(&output.stdout).trim(),
-                ))
-            } else {
-                None
+/// Where OpenCPN may be: `opencpn` in the folders of `path` (the `PATH`
+/// value), then where its installers put it: the app on macOS, Program Files
+/// on Windows (64-bit OpenCPN 5.15 and later, then 32-bit), and the Flatpak
+/// launchers on Linux.
+fn install_locations(path: Option<OsString>) -> Vec<PathBuf> {
+    let name = if cfg!(windows) {
+        "opencpn.exe"
+    } else {
+        "opencpn"
+    };
+    let mut locations: Vec<PathBuf> = path
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(name))
+        .collect();
+    if cfg!(target_os = "macos") {
+        locations.push("/Applications/OpenCPN.app/Contents/MacOS/OpenCPN".into());
+        locations.push("/Applications/OpenCPN.app/Contents/MacOS/opencpn".into());
+    } else if cfg!(windows) {
+        for program_files in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(dir) = std::env::var_os(program_files) {
+                locations.push(PathBuf::from(dir).join("OpenCPN").join(name));
             }
-        })
+        }
+    } else {
+        let flatpak = "exports/bin/org.opencpn.OpenCPN";
+        if let Some(home) = crate::config::home_dir() {
+            locations.push(home.join(".local/share/flatpak").join(flatpak));
+        }
+        locations.push(Path::new("/var/lib/flatpak").join(flatpak));
+    }
+    locations
 }
 
 #[cfg(test)]
@@ -668,9 +681,26 @@ mod tests {
         let mut options = opts(true, true);
         options.path = Some(PathBuf::from("/opt/opencpn/bin/opencpn"));
         assert_eq!(
-            find_opencpn(&options),
+            find_opencpn(options.path.as_deref()),
             Some(PathBuf::from("/opt/opencpn/bin/opencpn"))
         );
+    }
+
+    #[test]
+    fn opencpn_on_path_comes_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = if cfg!(windows) {
+            "opencpn.exe"
+        } else {
+            "opencpn"
+        };
+        let exe = dir.path().join(name);
+        std::fs::write(&exe, "").unwrap();
+        let path = std::env::join_paths([Path::new("nowhere"), dir.path()]).unwrap();
+        let found = install_locations(Some(path))
+            .into_iter()
+            .find(|candidate| candidate.is_file());
+        assert_eq!(found, Some(exe));
     }
 
     /// A fake `opencpn` shell script in a temporary directory.
